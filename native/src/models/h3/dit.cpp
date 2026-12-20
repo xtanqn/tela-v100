@@ -620,7 +620,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
 void run_block_f32res(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
                       const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream);
 void run_block_fp16safe(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
-                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream);
+                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream,
+                        LiteCaPass* liteca = nullptr);
 
 namespace {
 constexpr std::size_t k_fp8_fold_ws_bytes = std::size_t(64) << 20;
@@ -744,7 +745,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
   }();
   bool f32res = f32res_env && b.h32 != nullptr && b.qkv_chunk == 0 && !control && model.ref_lora == nullptr &&
                 model.controlnet == nullptr && model.hessian_capture == nullptr && b.head_groups == 1 &&
-                !b.branch_streamed && !linear_2slot && model.plan.cache == nullptr &&
+                !b.branch_streamed && !linear_2slot && model.plan.cache == nullptr && liteca == nullptr &&
                 model.profile.precision.weights == linear::Format::bf16;
   bool fp16safe = fp16safe_env && b.h32 != nullptr && b.qkv_chunk == 0 && !control && model.ref_lora == nullptr &&
                   model.controlnet == nullptr && model.hessian_capture == nullptr && b.head_groups == 1 &&
@@ -798,7 +799,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         blk = &mat;
       }
       if (fp16safe_on)
-        run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream);
+        run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream, liteca);
       else if (f32res_on)
         run_block_f32res(model, *blk, at, mod, attention, b.h, b.h32, stream);
       else
@@ -827,7 +828,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
           blk = &mat;
         }
         if (fp16safe_on)
-          run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream);
+          run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream, liteca);
         else if (f32res_on)
           run_block_f32res(model, *blk, at, mod, attention, b.h, b.h32, stream);
         else
@@ -1688,7 +1689,8 @@ void run_block_f32res(Model& model, const Block& block, const plan::Position& at
 // swiglu/act, out/fc2 outputs) with the same /16, /16, /8 power-of-two scale
 // domains as ComfyUI FP16Safe. Uses the Sol attention fp16 in/out path.
 void run_block_fp16safe(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
-                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream) {
+                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream,
+                        LiteCaPass* liteca) {
   Buffers& b = model.buffers;
   const gpu::Precision& precision = model.profile.precision;
   DitClock clk;
@@ -1862,13 +1864,26 @@ void run_block_fp16safe(Model& model, const Block& block, const plan::Position& 
     args.workspace = attn_ws.data;
     args.workspace_bytes = attn_ws.bytes;
     args.out = reinterpret_cast<__nv_bfloat16*>(b.attn);
-    args.qkv_fp16 = true;
-    args.out_fp16 = true;
     const attn::Plan plan =
         plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
     if (plan.keys != attn::Keys::all) args.path = precision.sparse;
-    attn::attend(args, plan, stream);
-    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+    // Only the Sol kernel consumes fp16 qkv/out directly. Other attention paths
+    // (Spark / dense / mma_int8) read qkv as bf16 and write bf16 out, so bridge
+    // the dtype in place around the call instead of feeding them fp16 bytes.
+    const bool sol_attn = args.path == attn::Path::sol;
+    if (sol_attn) {
+      args.qkv_fp16 = true;
+      args.out_fp16 = true;
+      attn::attend(args, plan, stream);
+      plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+    } else {
+      norm::f16_to_bf16_inplace(qkv16.data, std::size_t(n) * 3 * k_inner, stream);
+      args.qkv_fp16 = false;
+      args.out_fp16 = false;
+      attn::attend(args, plan, stream);
+      plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+      norm::bf16_to_f16_inplace(b.attn, std::size_t(n) * k_inner, stream);
+    }
     check16("attn", reinterpret_cast<const __half*>(b.attn), std::size_t(n) * k_inner);
   }
   const double t_attn = clk.lap();
@@ -1882,6 +1897,8 @@ void run_block_fp16safe(Model& model, const Block& block, const plan::Position& 
     check16("out16", out16, std::size_t(n) * hidden);
     norm::gate_add_f32_f16(h32, out16, table + 2 * hidden, stride, ranges, count, row_mod, 0, n, hidden, attn_scale,
                            stream);
+    if (liteca != nullptr)
+      liteca_record_module_f16(*liteca, 2 * at.block, out16, attn_scale, 0, n, stream);
   }
   const double t_out = clk.lap();
 
@@ -1905,6 +1922,8 @@ void run_block_fp16safe(Model& model, const Block& block, const plan::Position& 
     check16("fc2", out16, std::size_t(nc) * hidden);
     norm::gate_add_f32_f16(h32 + std::size_t(begin) * hidden, out16, table + 5 * hidden, stride, ranges, count,
                            row_mod, begin, nc, hidden, mlp_scale, stream);
+    if (liteca != nullptr)
+      liteca_record_module_f16(*liteca, 2 * at.block + 1, out16, mlp_scale, begin, nc, stream);
   }
   const double t_mlp = clk.lap();
   DitProfile& prof = dit_profile();

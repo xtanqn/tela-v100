@@ -1225,6 +1225,31 @@ f16_to_bf16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
 }
 
 __global__ void __launch_bounds__(block_threads)
+bf16_to_f16_inplace_vec8_kernel(uint4* data, std::size_t n_vec8) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= n_vec8) return;
+  const uint4 u = data[i];
+  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
+  std::uint32_t out_w[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    out_w[k] = *reinterpret_cast<const std::uint32_t*>(&h);
+  }
+  data[i] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+bf16_to_f16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(&data[i]);
+  const __half h = __float2half_rn(__bfloat162float(b));
+  data[i] = *reinterpret_cast<const std::uint16_t*>(&h);
+}
+
+__global__ void __launch_bounds__(block_threads)
 add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
   const int row = static_cast<int>(blockIdx.x);
   if (row >= rows) return;
@@ -1288,6 +1313,20 @@ void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
         static_cast<uint4*>(data), n8);
   } else {
     f16_to_bf16_inplace_scalar_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(
+        static_cast<std::uint16_t*>(data), count);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void bf16_to_f16_inplace(void* data, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  TELA_CHECK(data != nullptr, "norm::bf16_to_f16_inplace: null pointer");
+  if ((count & 7u) == 0 && (reinterpret_cast<std::uintptr_t>(data) & 15u) == 0) {
+    const std::size_t n8 = count >> 3;
+    bf16_to_f16_inplace_vec8_kernel<<<blocks_for(n8, block_threads), block_threads, 0, stream>>>(
+        static_cast<uint4*>(data), n8);
+  } else {
+    bf16_to_f16_inplace_scalar_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(
         static_cast<std::uint16_t*>(data), count);
   }
   CUDA_CHECK(cudaGetLastError());

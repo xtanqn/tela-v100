@@ -79,10 +79,13 @@ std::string banner(const Banner& b) {
                        l.apply == lora::Apply::fold ? "fold" : "branch");
   });
   const plan::Settings& a = b.attention;
+  const bool sol_attn = b.profile.precision.dense == attn::Path::sol || b.profile.precision.sparse == attn::Path::sol;
   const std::string attention =
-      (a.variant == plan::Variant::spark
-           ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, a.topk * 100, sep, b.dense_steps)
-           : std::string("dense")) +
+      (sol_attn ? std::string("Sol")
+                : a.variant == plan::Variant::spark
+                      ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, a.topk * 100, sep,
+                                    b.dense_steps)
+                      : std::string("dense")) +
       (a.ref_cache != plan::RefCache::off
            ? std::format("{}ref-cache {}", sep, plan::ref_cache_mode_label(a))
            : (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : ""));

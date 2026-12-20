@@ -6,6 +6,7 @@
 #include "nn/norm.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -37,6 +38,8 @@ struct LiteCaPass {
 
 void liteca_gate_add_accum(const LiteCaPass& pass, int module_idx, const nn::Gate& gate, const __nv_bfloat16* y,
                            cudaStream_t stream);
+void liteca_record_module_f16(const LiteCaPass& pass, int module_idx, const __half* y, float scale, int row_begin,
+                              int rows, cudaStream_t stream);
 
 class LiteCaSession {
  public:

@@ -691,7 +691,10 @@ class H3Pipeline final : public engine::Pipeline {
       auto& b = s.relay.base;
       b.steps = options_.pack.knots.size() > 1 ? model::nfe_count(options_.pack.sampler, options_.pack.knots) : 6;
       b.blocks = b.total_blocks = model::block_count, b.resident_blocks = model_.resident_blocks;
-      b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
+      const bool sol_attn = model_.profile.precision.dense == attn::Path::sol ||
+                            model_.profile.precision.sparse == attn::Path::sol;
+      b.is_spark = (!sol_attn && s.eff_attn.variant == plan::Variant::spark) ? 1 : 0;
+      b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
       preview_tae_view_ = {};

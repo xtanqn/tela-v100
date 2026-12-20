@@ -5,6 +5,7 @@
 #include "core/ring.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -165,6 +166,13 @@ struct SkipArgs {
 
 void accum_banks_f32(const __nv_bfloat16* y, const __nv_bfloat16* w_mod, float* accum_banks, int m_tokens,
                      const ModalityLayout& mod_layout, int hidden, int k_rank, cudaStream_t stream);
+
+// FP16Fast path: accumulate module banks directly from an fp16 output buffer.
+// y holds `rows` rows in layout space starting at row_begin; values are scaled by `scale`
+// to the real-domain activation expected by the bf16 basis weights.
+void accum_banks_f16_scaled(const __half* y, float scale, const __nv_bfloat16* w_mod, float* accum_banks,
+                            int row_begin, int rows, int va_begin, int m_tokens, const ModalityLayout& mod_layout,
+                            int hidden, int k_rank, cudaStream_t stream);
 
 void residual_diff_bf16(const __nv_bfloat16* h_out, const __nv_bfloat16* h_in, __nv_bfloat16* res_out,
                         std::size_t elems, cudaStream_t stream);

@@ -261,6 +261,15 @@ void liteca_gate_add_accum(const LiteCaPass& pass, int module_idx, const nn::Gat
                      c->modality_layout(), hidden, c->config().schedule.k_rank, stream);
 }
 
+void liteca_record_module_f16(const LiteCaPass& pass, int module_idx, const __half* y, float scale, int row_begin,
+                              int rows, cudaStream_t stream) {
+  liteca::Cache* c = pass.cache;
+  if (!c || !c->is_module_active(module_idx)) return;
+  liteca::accum_banks_f16_scaled(y, scale, c->module_weights_dev(module_idx), c->accum_dev(), row_begin, rows,
+                                 pass.va_begin, c->m_tokens(), c->modality_layout(), hidden,
+                                 c->config().schedule.k_rank, stream);
+}
+
 void LiteCaSession::init(Model& model, const Request& request, bool has_cfg, bool host_history, cudaStream_t stream) {
   const int steps = int(request.sigmas.size()) - 1;
   TELA_CHECK(steps >= liteca::k_min_steps, "liteca: requires at least 10 denoising steps");

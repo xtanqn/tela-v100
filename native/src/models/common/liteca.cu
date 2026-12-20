@@ -56,6 +56,56 @@ __global__ void __launch_bounds__(k_block)
 }
 
 __global__ void __launch_bounds__(k_block)
+    accum_banks_f16_scaled_vec_kernel(const uint4* __restrict__ y, float scale, const uint4* __restrict__ w_mod,
+                                      float4* __restrict__ accum_banks, int row_begin, int rows, int va_begin,
+                                      int m_tokens, ModalityLayout mod_layout, int vecs_per_row, int k_rank) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(vecs_per_row);
+  if (idx >= total) return;
+  const int local_r = int(idx / std::size_t(vecs_per_row));
+  const int tok_r = row_begin + local_r - va_begin;
+  if (tok_r < 0 || tok_r >= m_tokens) return;
+  const int v = int(idx % std::size_t(vecs_per_row));
+  const int mod = modality_of_row(mod_layout, tok_r);
+
+  const uint4 raw = y[idx];
+  float yv[k_vec];
+  const auto* hp = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f = __half22float2(hp[j]);
+    yv[2 * j] = f.x * scale;
+    yv[2 * j + 1] = f.y * scale;
+  }
+  const std::size_t tok_idx = std::size_t(tok_r) * std::size_t(vecs_per_row) + std::size_t(v);
+  accum_vec8_banks(yv, w_mod, accum_banks, tok_idx, std::size_t(m_tokens) * std::size_t(vecs_per_row), v, mod,
+                   mod_layout.num_modalities, vecs_per_row, k_rank);
+}
+
+__global__ void __launch_bounds__(k_block)
+    accum_banks_f16_scaled_scalar_kernel(const __half* __restrict__ y, float scale,
+                                         const __nv_bfloat16* __restrict__ w_mod, float* __restrict__ accum_banks,
+                                         int row_begin, int rows, int va_begin, int m_tokens, ModalityLayout mod_layout,
+                                         int hidden, int k_rank) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(hidden);
+  if (idx >= total) return;
+  const int local_r = int(idx / std::size_t(hidden));
+  const int tok_r = row_begin + local_r - va_begin;
+  if (tok_r < 0 || tok_r >= m_tokens) return;
+  const int d = int(idx % std::size_t(hidden));
+  const int mod = modality_of_row(mod_layout, tok_r);
+  const float yv = __half2float(y[idx]) * scale;
+  const std::size_t acc_elems = std::size_t(m_tokens) * std::size_t(hidden);
+  const std::size_t tok_off = std::size_t(tok_r) * std::size_t(hidden) + std::size_t(d);
+  for (int k = 0; k < k_rank; ++k) {
+    const float wv = __bfloat162float(w_mod[std::size_t((k * mod_layout.num_modalities + mod) * hidden + d)]);
+    accum_banks[std::size_t(k) * acc_elems + tok_off] =
+        fmaf(yv, wv, accum_banks[std::size_t(k) * acc_elems + tok_off]);
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
     residual_diff_vec_kernel(const uint4* h_out, const uint4* h_in, uint4* res_out, std::size_t vectors) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   if (idx >= vectors) return;
@@ -359,6 +409,31 @@ void accum_banks_f32(const __nv_bfloat16* y, const __nv_bfloat16* w_mod, float* 
     const std::size_t total = std::size_t(m_tokens) * std::size_t(hidden);
     accum_banks_scalar_kernel<<<blocks_for(total, std::size_t(k_block)), k_block, 0, stream>>>(
         y, w_mod, accum_banks, m_tokens, mod_layout, hidden, k_rank);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void accum_banks_f16_scaled(const __half* y, float scale, const __nv_bfloat16* w_mod, float* accum_banks,
+                            int row_begin, int rows, int va_begin, int m_tokens, const ModalityLayout& mod_layout,
+                            int hidden, int k_rank, cudaStream_t stream) {
+  if (rows <= 0 || m_tokens == 0 || hidden == 0 || k_rank == 0) return;
+  TELA_CHECK(m_tokens > 0 && hidden > 0 && k_rank > 0 && k_rank <= k_max_rank && mod_layout.count >= 1 &&
+                 mod_layout.count <= k_max_modalities && mod_layout.num_modalities >= 1,
+             "liteca::accum_banks_f16_scaled: invalid dimensions");
+  TELA_CHECK(y != nullptr && w_mod != nullptr && accum_banks != nullptr,
+             "liteca::accum_banks_f16_scaled: null pointer");
+  if (row_begin + rows <= va_begin || row_begin >= va_begin + m_tokens) return;
+  if ((hidden % k_vec) == 0 && is_aligned16(y) && is_aligned16(w_mod) && is_aligned16(accum_banks)) {
+    const int vecs_per_row = hidden / k_vec;
+    const std::size_t total = std::size_t(rows) * std::size_t(vecs_per_row);
+    accum_banks_f16_scaled_vec_kernel<<<blocks_for(total, std::size_t(k_block)), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(y), scale, reinterpret_cast<const uint4*>(w_mod),
+        reinterpret_cast<float4*>(accum_banks), row_begin, rows, va_begin, m_tokens, mod_layout, vecs_per_row,
+        k_rank);
+  } else {
+    const std::size_t total = std::size_t(rows) * std::size_t(hidden);
+    accum_banks_f16_scaled_scalar_kernel<<<blocks_for(total, std::size_t(k_block)), k_block, 0, stream>>>(
+        y, scale, w_mod, accum_banks, row_begin, rows, va_begin, m_tokens, mod_layout, hidden, k_rank);
   }
   CUDA_CHECK(cudaGetLastError());
 }
