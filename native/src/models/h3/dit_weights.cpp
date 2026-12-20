@@ -182,7 +182,8 @@ const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, s
 
 namespace {
 
-void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, void* out_stage) {
+void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, void* out_stage,
+                         bool force_host) {
   using bf16 = __nv_bfloat16;
   const auto ref_lins = h3_lin.refiner_gemms();
   const lora::Linear& cond_lin = h3_lin.condition();
@@ -197,6 +198,8 @@ void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, v
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, ref_lins[idx].rows, ref_lins[idx].cols));
   }
   measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, cond_lin.rows, cond_lin.cols));
+  if (force_host && os::plan_host_tier(measure.bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk)
+    throw std::runtime_error("refiner-residency=host requires more available RAM. Use refiner-residency=auto.");
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
@@ -243,10 +246,6 @@ void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, v
 
 }
 
-std::string_view detect_root(const Safetensors& file) {
-  return file.has("adaln_t_table") ? std::string_view("") : detail::root;
-}
-
 std::string_view detect_overlay_root(const Safetensors& file) {
   for (const std::string& name : file.names()) {
     if (name.starts_with(detail::root)) return detail::root;
@@ -285,6 +284,29 @@ Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file,
       .overlay_root = overlay_owner ? detect_overlay_root(*overlay_owner) : std::string_view(""),
   };
   check_counts(l);
+  if (!has_tensor(l, "adaln_t_table")) {
+    l.unpruned_adaln = build_unpruned_adaln(l.file, l.root, l.path);
+    if (l.unpruned_adaln) {
+      reject_adaln_loras(l.stack, l.path);
+      if (l.overlay) {
+        auto check_overlay_adaln = [&](std::string_view prefix) {
+          for (std::string_view sfx : {".weight", ".bias"}) {
+            const std::string rel = std::string(prefix) + std::string(sfx);
+            if (resolve_overlay_name(*l.overlay, l.overlay_root, rel)) {
+              throw std::runtime_error(
+                  l.path.string() + ": adapter overlay " + l.overlay_path->filename().string() + " overrides " + rel +
+                  " without providing adaln_t_table (use a pruned H3 checkpoint or convert via `tela quantize`)");
+            }
+          }
+        };
+        for (int i = 0; i < block_count; ++i)
+          check_overlay_adaln("blocks." + std::to_string(i) + ".adaln_proj.linear");
+        check_overlay_adaln("final_layer.adaln_proj.linear");
+      }
+      log("dit_load",
+          std::format("unpruned H3 checkpoint: synthesized rank-{} AdaLN curve table from time_embedder", curve_dim));
+    }
+  }
   return l;
 }
 
@@ -469,17 +491,35 @@ std::size_t block_header_bytes() {
   return off;
 }
 
+void load_adaln_linear(const Load& l, std::string_view rel_prefix, int rows,
+                       const __nv_bfloat16*& dst_w, const float*& dst_b) {
+  if (l.unpruned_adaln) {
+    const ProjectedAdaln proj =
+        project_unpruned_adaln(*l.unpruned_adaln, l.file, l.path, std::string(l.root) + std::string(rel_prefix), rows);
+    const std::size_t w_bytes = proj.weight.size() * sizeof(__nv_bfloat16);
+    const std::size_t b_bytes = proj.bias.size() * sizeof(float);
+    void* dev_w = l.alloc(w_bytes);
+    void* dev_b = l.alloc(b_bytes);
+    upload(l, dev_w, proj.weight.data(), w_bytes);
+    upload(l, dev_b, proj.bias.data(), b_bytes);
+    dst_w = static_cast<const __nv_bfloat16*>(dev_w);
+    dst_b = static_cast<const float*>(dev_b);
+    return;
+  }
+  const std::string key = "diffusion_model." + std::string(rel_prefix);
+  const lora::Linear lin{key, rows, curve_dim, 0, lora::BranchKind::shadow_fold, true};
+  dst_w = load_bf16_weight(l, lin);
+  dst_b = upload_adaln_bias(l, std::string(rel_prefix) + ".bias", rows, key);
+}
+
 void load_block_header(const Load& l, int i, Block& block) {
   using bf16 = __nv_bfloat16;
   const std::string at = "blocks." + std::to_string(i) + ".";
-  const std::string adaln_key = "diffusion_model." + at + "adaln_proj.linear";
-  const lora::Linear adaln_lin{adaln_key, int(k_adaln_rows), curve_dim, 0, lora::BranchKind::shadow_fold, true};
   block.norm1 = upload<bf16>(l, at + "norm1.weight", {hidden});
   block.norm2 = upload<bf16>(l, at + "norm2.weight", {hidden});
   block.q_norm = upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
   block.k_norm = upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
-  block.adaln = load_bf16_weight(l, adaln_lin);
-  block.adaln_bias = upload_adaln_bias(l, at + "adaln_proj.linear.bias", k_adaln_rows, adaln_key);
+  load_adaln_linear(l, at + "adaln_proj.linear", int(k_adaln_rows), block.adaln, block.adaln_bias);
 }
 
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
@@ -567,6 +607,49 @@ std::size_t load_arena_floor_bytes(const Model& model) {
   const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, {}, 8192, floor_mode);
   return std::size_t(8192) * (std::size_t(hidden) + heads * head_dim) * sizeof(__nv_bfloat16) +
          std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
+}
+
+bool heap_contains(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept {
+  const std::uintptr_t base = heap.base_address();
+  const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
+  if (base == 0 || addr < base || (addr - base) + bytes > heap.used()) return false;
+  out_off = static_cast<std::size_t>(addr - base);
+  return true;
+}
+
+void read_heap_to_host(const Heap& heap, const void* ptr, std::size_t bytes, void* host_dst,
+                       PinnedUploader* uploader, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (!ptr) {
+    std::memset(host_dst, 0, bytes);
+    return;
+  }
+  std::size_t heap_off = 0;
+  const bool in_heap = heap_contains(heap, ptr, bytes, heap_off);
+  if (!in_heap || (!heap.is_parked() && heap_off + bytes <= heap.mapped())) {
+    if (uploader) {
+      uploader->download(host_dst, ptr, bytes, stream);
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(host_dst, ptr, bytes, cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+    }
+    return;
+  }
+  const std::vector<Copy> copies = heap.host_copies(heap_off, bytes);
+  std::vector<HostCopy> batch;
+  batch.reserve(copies.size());
+  auto* dst = static_cast<std::byte*>(host_dst);
+  for (const Copy& c : copies) {
+    const std::size_t file_off = c.file ? static_cast<std::size_t>(c.host - c.file->data()) : 0;
+    batch.push_back({dst + c.offset, ByteSource{c.host, c.bytes, c.file, file_off}});
+  }
+  PinnedUploader* up = uploader ? uploader : heap.stream_uploader();
+  std::optional<PinnedUploader> local_up;
+  if (!up) {
+    local_up.emplace("heap_host_read", std::size_t(4) << 20, 1);
+    up = &*local_up;
+  }
+  up->read_host_batch(batch);
 }
 
 }
@@ -690,7 +773,15 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
 
 void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
   using bf16 = __nv_bfloat16;
-  w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  w.adaln_unpruned = bool(l.unpruned_adaln);
+  if (l.unpruned_adaln) {
+    const std::size_t bytes = l.unpruned_adaln->table.size() * sizeof(float);
+    void* to = l.alloc(bytes);
+    detail::upload(l, to, l.unpruned_adaln->table.data(), bytes);
+    w.curve_table = static_cast<const float*>(to);
+  } else {
+    w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  }
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
@@ -708,11 +799,14 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   }
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
   w.head_norm_f32 = detail::upload<float>(l, "final_layer.norm.weight", {hidden});
-  const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
-                        lora::BranchKind::shadow_fold, true};
-  w.io.head_adaln = detail::load_bf16_weight(l, ha);
-  w.head_adaln_f32 = load_fp32_weight(l, ha);
-  w.io.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden, ha.key);
+  detail::load_adaln_linear(l, "final_layer.adaln_proj.linear", 2 * hidden, w.io.head_adaln, w.io.head_adaln_bias);
+  if (!l.unpruned_adaln) {
+    const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
+                          lora::BranchKind::shadow_fold, true};
+    w.head_adaln_f32 = load_fp32_weight(l, ha);
+  } else {
+    w.head_adaln_f32 = nullptr;
+  }
   w.base_io = w.io;
 
   load_output_head(l, "final_layer.video_out", video_in, w.head.pdd_steps, w.head.video_w, w.head.video_b, false,
@@ -775,6 +869,10 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   }
 
   for (const lora::Linear& lin : h3_lin.block_adalns()) {
+    if (l.unpruned_adaln) {
+      detail::validate_unpruned_adaln(l, detail::strip_diffusion_prefix(lin.key), lin.rows);
+      continue;
+    }
     const std::size_t br_bytes = shadow_fold_branch_bytes(stack, lin);
     plan.expected_branch_bytes += br_bytes;
     plan.branch_non_block_bytes += br_bytes;
@@ -794,6 +892,10 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   }
 
   auto scan_non_block = [&](const lora::Linear& lin, bool is_refiner_or_cond) {
+    if (l.unpruned_adaln && is_adaln_key(lin.key)) {
+      detail::validate_unpruned_adaln(l, detail::strip_diffusion_prefix(lin.key), lin.rows);
+      return;
+    }
     const std::size_t br_bytes = lin.branch == lora::BranchKind::shadow_fold
                                      ? shadow_fold_branch_bytes(stack, lin)
                                      : round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
@@ -814,7 +916,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   for (const lora::Linear& lin : h3_lin.head_io()) scan_non_block(lin, false);
 
   const std::size_t arena_floor = detail::load_arena_floor_bytes(model);
-  plan.offload_refiner =
+  plan.offload_refiner = w4a4.force_host_refiner ||
       (total_blocks_est + refiner_cond_bytes + plan.expected_branch_bytes + arena_floor) > plan.effective_budget_bytes;
   return plan;
 }
@@ -863,6 +965,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
         },
         [&](int, int, std::size_t idx) { return detail::load_linear(l, blk_gemms[idx], target); },
         [&](int i) {
+          w.blocks[i].format = target;
           if (w4a4.on_calibrate) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load_start).count();
             w4a4.on_calibrate(i + 1, block_count, ms, load_label);
@@ -884,7 +987,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
         std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f} checkpoint_tail_bytes={}",
-                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
+                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "host" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.heap.used()) / (1024.0 * 1024.0), model.heap.borrowed_bytes()));
   }
@@ -926,7 +1029,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;
-  Weights& w = model.weights = {};
+  model.weights.reset();
+  Weights& w = model.weights;
 
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
@@ -976,7 +1080,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 
   const auto ref_lins = h3_lin.refiner_gemms();
   if (plan.offload_refiner) {
-    detail::load_refiner_pinned(model, l, h3_lin, ref_out_stage);
+    detail::load_refiner_pinned(model, l, h3_lin, ref_out_stage, w4a4.force_host_refiner);
   } else {
     std::size_t ridx = 0;
     for (int i = 0; i < refiner_block_count; ++i) {

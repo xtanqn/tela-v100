@@ -13,6 +13,10 @@
 #include <string>
 #include <vector>
 
+namespace tela {
+class Safetensors;
+}
+
 namespace tela::vae {
 
 enum class EncodePrecision : std::uint8_t {
@@ -36,6 +40,8 @@ class Encoder {
 
   static int latent_frames(int frames);
   void set_vram_budget(std::size_t bytes);
+  void release_gpu() const noexcept;
+  std::size_t weights_bytes(int frames) const;
   std::size_t scratch_bytes(int frames, int height, int width) const;
 
   std::vector<float> encode(const std::uint8_t* frames, int count, int height, int width,
@@ -76,6 +82,7 @@ class Decoder {
   Decoder& operator=(const Decoder&) = delete;
 
   static int output_frames(int latent_t);
+  static bool is_float_checkpoint(const Safetensors& st) noexcept;
   int output_frames_for(int latent_t) const;
   static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8, int dec_layers = 36) noexcept;
   static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0,

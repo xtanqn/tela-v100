@@ -55,6 +55,8 @@ void launch_embed_norm0_bf16(const float* z, int B, int T, int H, int W, bool ap
                              const StaticWeights& sw, __half* x_out, __nv_bfloat16* out_bf16, cudaStream_t stream);
 void launch_embed_norm0_f16(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                             const StaticWeights& sw, __half* x_out, __half* out_f16, cudaStream_t stream);
+void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, int dim, cudaStream_t stream);
+void launch_swiglu_f16(const __half* in, int rows, int ff_dim, __half* out, cudaStream_t stream);
 void launch_sol_embed_norm0(const float* z, int tokens,
                             const int* tok_src, const int* global_slot, int rows,
                             const StaticWeights& sw, bool apply_post_quant,

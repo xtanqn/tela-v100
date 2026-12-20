@@ -110,13 +110,23 @@ __device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::ui
   asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(b0));
   asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
+  // sm70: reuse the emulated f32-accumulator MMA, then round back to f16 pairs.
+  const float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+  const float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+  float acc[4] = {d0.x, d0.y, d1.x, d1.y};
+  tela::kernels::mma_m16n8k16_f16(acc, a, b0, b1);
+  const __half2 h0 = __floats2half2_rn(acc[0], acc[1]);
+  const __half2 h1 = __floats2half2_rn(acc[2], acc[3]);
+  d[0] = *reinterpret_cast<const std::uint32_t*>(&h0);
+  d[1] = *reinterpret_cast<const std::uint32_t*>(&h1);
 #endif
 }
 

@@ -2256,6 +2256,13 @@ void Decoder::release_gpu() const noexcept {
   impl_->pinned_io.reset();
 }
 
+bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
+  constexpr std::string_view k_probe_key = "decoder.transformer_blocks.0.attn.to_qkv.weight";
+  if (!st.has(k_probe_key)) return false;
+  const Dtype dt = st.at(k_probe_key).dtype;
+  return dt == Dtype::f16 || dt == Dtype::bf16 || dt == Dtype::f32;
+}
+
 int Decoder::output_frames(int latent_t) {
   if (latent_t <= 0) throw std::invalid_argument("vae decoder: latent_t must be positive");
   if (latent_t == 1) return 1;

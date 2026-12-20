@@ -86,9 +86,10 @@ double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexc
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
+  // sm_70: V100 downstream build (Sol attention + solattn/FA2 sm70 VAE validated).
   // sm_75: Tesla T4 / RTX 20xx e2e + Spark verified on #365 after the #361 SMEM fit.
-  const bool tested = facts.cc == 75 || facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
-  const bool unsupported = facts.cc == 80 || facts.cc < 75;
+  const bool tested = facts.cc == 70 || facts.cc == 75 || facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
+  const bool unsupported = facts.cc == 80 || facts.cc < 70;
   const Support support = tested ? Support::tested : (unsupported ? Support::unsupported : Support::untested);
   Profile profile{.facts = facts, .support = support};
   Precision& p = profile.precision;
