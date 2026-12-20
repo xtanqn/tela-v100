@@ -104,8 +104,10 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
     throw std::runtime_error("dit=" + std::string(label(p.weights)) + " with linear=" + std::string(label(p.linear)) +
                              " is unsupported on compute capability " + cc_label(facts.cc));
   }
-  p.dense = choose("attn-dense", overrides.dense, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
-  p.sparse = choose("attn-sparse", overrides.sparse, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
+  const attn::Path standard_attn = facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
+  const bool sol_default = facts.cc == 70 && attn::sol_available();
+  p.dense = choose("attn-dense", overrides.dense, sol_default ? attn::Path::sol : standard_attn, facts);
+  p.sparse = choose("attn-sparse", overrides.sparse, p.dense == attn::Path::sol ? attn::Path::sol : standard_attn, facts);
   profile.residency = overrides.residency.value_or(Residency::keep);
   return profile;
 }

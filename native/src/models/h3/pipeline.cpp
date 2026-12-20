@@ -649,6 +649,13 @@ class H3Pipeline final : public engine::Pipeline {
     warn_multistage_sampler_compat(stage.next_options, model_.weights);
     if (const std::string msg = model::low_step_no_lora_warning(stage.next_options, model_.weights.head); !msg.empty())
       warn("", msg);
+    if (profile.facts.cc == 70 && effective_attention(stage.next_options).variant == plan::Variant::spark) {
+      if (profile.precision.dense == attn::Path::sol)
+        warn("attention", "sm70: Sol sparse attention is active; --spark is bypassed on V100 (Sol handles the sparse route)");
+      else
+        warn("attention", "sm70: Spark uses software-emulated INT8 MMA and is much slower than Sol on V100; "
+                          "use --quant attn-dense=sol (or drop --spark) for best performance");
+    }
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 

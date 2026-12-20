@@ -91,9 +91,14 @@ int main() {
                        gpu::pick(b200, {}).support == gpu::Support::untested,
                    "sm_90 / sm_100 stay untested");
     check::require(gpu::pick(facts(80, 108, 40, 40), {}).support == gpu::Support::unsupported &&
-                       gpu::pick(facts(70, 80, 6, 16), {}).support == gpu::Support::unsupported &&
                        gpu::pick(facts(61, 28, 3, 11), {}).support == gpu::Support::unsupported,
-                   "sm_80 and < sm_75 report Support::unsupported");
+                   "sm_80 and < sm_70 report Support::unsupported");
+    const gpu::Profile v100 = gpu::pick(facts(70, 80, 6, 16), {});
+    check::require(v100.support == gpu::Support::tested, "sm_70 V100 reports Support::tested");
+    const std::string v100_expected =
+        attn::sol_available() ? "int8.base.sol.sol" : "int8.base.mma_int8.mma_int8";
+    check::require(gpu::name(v100.precision) == v100_expected,
+                   "sm_70 default attention follows Sol availability, got " + gpu::name(v100.precision));
     for (const Row& row : rows) {
       const gpu::Profile profile = gpu::pick(row.facts, {});
       check::require(profile.support == row.support, std::string(row.gpu) + " support");
