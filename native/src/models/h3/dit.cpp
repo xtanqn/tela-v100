@@ -5,6 +5,8 @@
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
+#include <chrono>
+
 #include "core/check.h"
 #include "core/duty.h"
 #include "core/math.h"
@@ -26,6 +28,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +38,101 @@ namespace {
 
 constexpr int k_inner = heads * head_dim;
 constexpr float k_visual_pin = 0.999f;
+
+// Host-side DiT profiler (TELA_DIT_PROFILE=1). Complements perf::Phases, which
+// only covers the qkv/attention, out-proj and MLP regions with CUDA events.
+// Everything else in a DiT step (weight streaming, block rebasing, adaln
+// projection, embed, head, sampler math) was previously unaccounted for.
+struct DitProfile {
+  bool on = std::getenv("TELA_DIT_PROFILE") != nullptr;
+  double mod_ms = 0, embed_ms = 0, blocks_ms = 0, head_ms = 0;
+  double lease_ms = 0, pre_ms = 0, attn_ms = 0, out_ms = 0, mlp_ms = 0;
+  double setup_ms = 0, pace_ms = 0;
+  double loop_ms = 0, iter_ms = 0, gate_ms = 0;
+  double release_ms = 0;
+  double call_ms = 0;
+  long evals = 0, blocks = 0;
+  ~DitProfile() {
+    if (!on || evals == 0) return;
+    const double total = mod_ms + embed_ms + blocks_ms + head_ms;
+    const double in_blocks = lease_ms + pre_ms + attn_ms + out_ms + mlp_ms;
+    std::printf("[dit-profile] evals=%ld blocks=%ld  host total=%.2fs\n", evals, blocks, total / 1e3);
+    std::printf("[dit-profile]   evaluate : mod=%.2fs embed=%.2fs blocks=%.2fs head=%.2fs\n", mod_ms / 1e3,
+                embed_ms / 1e3, blocks_ms / 1e3, head_ms / 1e3);
+    std::printf("[dit-profile]   in blocks: lease=%.2fs pre=%.2fs attn=%.2fs out=%.2fs mlp=%.2fs other=%.2fs\n",
+                lease_ms / 1e3, pre_ms / 1e3, attn_ms / 1e3, out_ms / 1e3, mlp_ms / 1e3,
+                (blocks_ms - in_blocks) / 1e3);
+    std::printf("[dit-profile]   in blocks: setup(ring/prefetch)=%.2fs pace+progress=%.2fs\n", setup_ms / 1e3,
+                pace_ms / 1e3);
+    std::printf("[dit-profile]   loop=%.2fs iter_body=%.2fs (sum of the regions above should match)\n", loop_ms / 1e3,
+                iter_ms / 1e3);
+    std::printf("[dit-profile]   ring slot release (guard dtor)=%.2fs  run_block call=%.2fs\n", release_ms / 1e3,
+                call_ms / 1e3);
+    std::fflush(stdout);
+  }
+};
+
+DitProfile& dit_profile() {
+  static DitProfile p;
+  return p;
+}
+
+struct DitClock {
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  double lap() {
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+    t0 = now;
+    return ms;
+  }
+};
+
+// GPU-side breakdown of the DiT attention region (TELA_DIT_GPU_PROFILE=1).
+// perf::Phases only times the whole region; this splits it into qkv GEMM,
+// plan construction, the attention kernel itself and the plan epilogue.
+struct DitGpuProfile {
+  enum Slot { kQkv = 0, kPlanMake, kAttend, kPlanFinish, kSlotCount };
+  struct Pair { int slot = 0; cudaEvent_t a = nullptr, b = nullptr; };
+  bool on = std::getenv("TELA_DIT_GPU_PROFILE") != nullptr;
+  double ms[kSlotCount] = {0, 0, 0, 0};
+  int calls[kSlotCount] = {0, 0, 0, 0};
+  std::vector<Pair> pairs;
+
+  void begin(int slot, cudaStream_t s) {
+    if (!on) return;
+    Pair p;
+    p.slot = slot;
+    cudaEventCreate(&p.a);
+    cudaEventCreate(&p.b);
+    cudaEventRecord(p.a, s);
+    pairs.push_back(p);
+  }
+  void end(cudaStream_t s) {
+    if (!on || pairs.empty()) return;
+    cudaEventRecord(pairs.back().b, s);
+  }
+  ~DitGpuProfile() {
+    if (!on || pairs.empty()) return;
+    for (const Pair& p : pairs) {
+      float e = 0.f;
+      if (p.a && p.b && cudaEventElapsedTime(&e, p.a, p.b) == cudaSuccess) {
+        ms[p.slot] += e;
+        ++calls[p.slot];
+      }
+      if (p.a) cudaEventDestroy(p.a);
+      if (p.b) cudaEventDestroy(p.b);
+    }
+    std::printf("[dit-gpu] qkv_gemm=%.2fs(%d) plan_make=%.2fs(%d) attend=%.2fs(%d) plan_finish=%.2fs(%d)\n",
+                ms[kQkv] / 1e3, calls[kQkv], ms[kPlanMake] / 1e3, calls[kPlanMake], ms[kAttend] / 1e3,
+                calls[kAttend], ms[kPlanFinish] / 1e3, calls[kPlanFinish]);
+    std::fflush(stdout);
+  }
+};
+
+DitGpuProfile& dit_gpu_profile() {
+  static DitGpuProfile p;
+  return p;
+}
 constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
@@ -141,20 +239,86 @@ bool should_fuse_gate(const gpu::Profile& profile) noexcept {
   return linear::is_quantized(profile.precision.weights);
 }
 
+// Layer identity bits for the TELA_F16_LAYERS bisect mask: bit0=other
+// (condition/refiner/stage), bit1=qkv, bit2=out, bit3=fc1. fc2 is handled
+// separately in make_mlp (its scale differs).
+constexpr int k_f16_bit_other = 0x1;
+constexpr int k_f16_bit_qkv = 0x2;
+constexpr int k_f16_bit_out = 0x4;
+constexpr int k_f16_bit_fc1 = 0x8;
+
+// Scaled-domain factor shared by the fp16 chain: qkv input /16, swiglu up
+// branch /16, gate unscale x16 (Sol-Attn _ATTN_FIXED_SCALE/_BS).
+constexpr float k_f16_domain = 16.f;
+
 nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::Path path,
-                       std::span<const lora::Factors> branch) noexcept {
-  return {.w = w, .format = format, .path = path, .branch = branch, .chunk_rows = 0};
+                       std::span<const lora::Factors> branch, int layer_bit = k_f16_bit_other,
+                       bool allow_f16 = true) noexcept {
+  // TELA_F16_SPILL=1: Sol-Attn style scaled-domain fp16 chain. Every DiT linear
+  // layer routes its bf16 GEMM through cuBLASLt fp16 (Ring spill holds fp16
+  // contents when TELA_F16_SPILL_W=1). Scale domains:
+  //   qkv   scale=4: input h (O(34)) divided by 16 -> the fp16 D output (75k
+  //         real / 16 = 4.7k) fits fp16; q/k are restored by RMSNorm homogeneity
+  //         inside attention; v flows /16 into out_proj.
+  //   out   scale=0: input is already the /16 domain; output = out_proj/16
+  //         (39k/16 = 2.4k, fits fp16); unscaled at add_gated (Gate::y_scale).
+  //   fc1   scale=0: input is the AdaNorm output in the real domain (O(34));
+  //         fc1 output (585) is fp16-safe.
+  //   fc2   scale=0: input is the scaled-swiglu act (/16); fc2 output (501k/16
+  //         = 31k) fits fp16; unscaled at add_gated.
+  // TELA_F16_LAYERS=<mask> bisect switch: bit0=other, bit1=qkv, bit2=out,
+  // bit3=fc1. Default 0xF = all on.
+  static const int layer_mask = [] {
+    const char* m = std::getenv("TELA_F16_LAYERS");
+    return m ? std::atoi(m) : 0xF;
+  }();
+  static const bool spill_f16 = [] {
+    const char* v = std::getenv("TELA_F16_SPILL");
+    return v && v[0] == '1';
+  }();
+  nn::Linear lin{.w = w, .format = format, .path = path, .branch = branch, .chunk_rows = 0};
+  if (!allow_f16 || !spill_f16 || format != linear::Format::bf16 || !(layer_mask & layer_bit)) return lin;
+  // Only the condition projection (other bit) needs a /16 output domain: its
+  // input is the raw text embedding (15.9k) and its output reaches 75k. The
+  // main-DiT qkv output is only ~O(30) (AdaNorm output O(4) x weight), so it
+  // stays at scale 0 - keeping its LoRA branch (added in the real domain)
+  // domain-consistent. out/fc1/fc2 consume real-domain activations and produce
+  // real-domain outputs at scale 0.
+  lin.f16_scale_bits = (layer_bit == k_f16_bit_other || layer_bit == k_f16_bit_qkv) ? 4 : 0;
+  return lin;
 }
 
 nn::Mlp make_mlp(const linear::Weight& fc1, const linear::Weight& fc2, linear::Format format, linear::Path path,
                  std::span<const lora::Factors> fc1_branch, std::span<const lora::Factors> fc2_branch,
-                 int fused_chunk_rows, bool swiglu_quant) noexcept {
-  return {.fc1 = make_linear(fc1, format, path, fc1_branch),
-          .fc2 = make_linear(fc2, format, path, fc2_branch),
+                 int fused_chunk_rows, bool swiglu_quant, bool allow_f16 = true) noexcept {
+  auto fc2_lin = make_linear(fc2, format, path, fc2_branch, k_f16_bit_other, allow_f16);
+  // fc2's gated-swiglu input (max ~21.4k) fits fp16, but its OUTPUT reaches
+  // ~501k (8.5x input) - beyond fp16's 65504. Scale the input by /8 (bits=3):
+  // the fp16 D output = fc2/8 = 62.6k fits, and the mlp gate unscales x8.
+  static const bool spill_f16_mlp = [] {
+    const char* v = std::getenv("TELA_F16_SPILL");
+    return v && v[0] == '1';
+  }();
+  if (allow_f16 && format == linear::Format::bf16 && spill_f16_mlp) fc2_lin.f16_scale_bits = 3;
+  // TELA_F16_FC2=<bits> overrides; -1 force-disables fc2's fp16 path (bisect).
+  if (allow_f16) {
+    if (const char* v = std::getenv("TELA_F16_FC2")) {
+      const int bits = std::atoi(v);
+      if (format == linear::Format::bf16) {
+        if (bits < 0) fc2_lin.f16_scale_bits = -1;
+        else if (bits >= 0) fc2_lin.f16_scale_bits = bits;
+      }
+    }
+  }
+  // The swiglu materialization keeps the up branch unscaled (the 21.4k product
+  // fits fp16); fc2's GEMM prescale handles the output domain.
+  return {.fc1 = make_linear(fc1, format, path, fc1_branch, k_f16_bit_fc1, allow_f16),
+          .fc2 = fc2_lin,
           .act = nn::Activation::swiglu,
           .chunk_rows = mlp_rows,
           .fused_chunk_rows = fused_chunk_rows,
-          .swiglu_quant = swiglu_quant};
+          .swiglu_quant = swiglu_quant,
+          .swiglu_up_scale = (allow_f16 && spill_f16_mlp) ? k_f16_domain : 1.f};
 }
 
 linear::Weight sized_weight(const linear::Weight& w, int rows, int cols) noexcept {
@@ -383,19 +547,28 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
 
   auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
+  DitGpuProfile& gp = dit_gpu_profile();
   {
     perf::Range nvtx_lin("linear");
+    gp.begin(DitGpuProfile::kQkv, stream);
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
+    gp.end(stream);
   }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
   perf::Range nvtx_attn("attention");
+  gp.begin(DitGpuProfile::kPlanMake, stream);
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+  gp.end(stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+  gp.begin(DitGpuProfile::kAttend, stream);
   attn::attend(args, plan, stream);
+  gp.end(stream);
+  gp.begin(DitGpuProfile::kPlanFinish, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+  gp.end(stream);
 }
 
 void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, float sigma, const float* x_in,
@@ -445,6 +618,85 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
+void run_block_f32res(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
+                      const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream);
+void run_block_fp16safe(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
+                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream);
+
+namespace {
+constexpr std::size_t k_fp8_fold_ws_bytes = std::size_t(64) << 20;
+
+bool block_has_fp8(const Block& blk) noexcept {
+  return blk.qkv.codes_fp8 || blk.out.codes_fp8 || blk.fc1.codes_fp8 || blk.fc2.codes_fp8;
+}
+
+// Materialize a block's 1-byte FP8 linears into the shared per-block scratch
+// (FP16 bit patterns for the FP16Safe chain, BF16 for generic paths).
+// If deferred :fold LoRA factors exist for this block, dequantize to FP32,
+// fold the factors in FP32 and convert to FP16/BF16 here so the stored base
+// weights stay untouched and are not double-quantized.
+Block materialize_fp8_block(const Model& model, const Block& src, int block_index, bool to_half,
+                            cudaStream_t stream) {
+  if (!block_has_fp8(src)) return src;
+  const Buffers& b = model.buffers;
+  std::byte* base = b.fp8_dequant;
+  const std::size_t cap = b.fp8_dequant_bytes;
+  if (!base || cap == 0) throw std::logic_error("fp8 block dequant scratch is not allocated");
+  Block dst = src;
+  std::size_t off = 0;
+  auto convert = [&](linear::Weight& d, const linear::Weight& s, int slot) {
+    if (!s.codes_fp8) return;
+    off = round_up(off, std::size_t(256));
+    const std::size_t bytes = round_up(linear::weight_bytes(linear::Format::bf16, s.rows, s.cols), std::size_t(256));
+    if (off + bytes > cap)
+      throw std::logic_error("fp8 block dequant scratch overflow for " + std::to_string(s.rows) + "x" +
+                             std::to_string(s.cols));
+    const std::size_t idx = std::size_t(block_index) * 4 + std::size_t(slot);
+    const lora::HostFactors* hf =
+        (block_index >= 0 && idx < model.fp8_fold.size() && !model.fp8_fold[idx].storage.empty())
+            ? &model.fp8_fold[idx]
+            : nullptr;
+    const std::size_t count = std::size_t(s.rows) * std::size_t(s.cols);
+    if (hf != nullptr) {
+      if (!b.fp8_fold_values || !b.fp8_fold_factors || !b.fp8_fold_ws)
+        throw std::logic_error("fp8 fold scratch is not allocated");
+      if (round_up(hf->storage.size(), std::size_t(256)) > b.fp8_fold_factors_bytes ||
+          count * sizeof(float) > b.fp8_fold_values_bytes)
+        throw std::logic_error("fp8 fold scratch is too small");
+      auto* values = reinterpret_cast<float*>(b.fp8_fold_values);
+      linear::fp8_dequantize_weight(s, values, stream);
+      CUDA_CHECK(cudaMemcpyAsync(b.fp8_fold_factors, hf->storage.data(), hf->storage.size(),
+                                 cudaMemcpyHostToDevice, stream));
+      std::vector<lora::Factors> factors;
+      factors.reserve(hf->items.size());
+      const auto host_base = reinterpret_cast<std::uintptr_t>(hf->storage.data());
+      const auto dev_base = reinterpret_cast<std::uintptr_t>(b.fp8_fold_factors);
+      for (const lora::Factors& f : hf->items) factors.push_back(lora::rebase(f, host_base, dev_base));
+      lora::fold(values, s.rows, s.cols, factors, stream, b.fp8_fold_ws, k_fp8_fold_ws_bytes);
+      if (to_half)
+        linear::convert_f32_to_f16(values, reinterpret_cast<__half*>(base + off), count, stream);
+      else
+        linear::convert_f32_to_bf16(values, reinterpret_cast<__nv_bfloat16*>(base + off), count, stream);
+    } else {
+      if (to_half)
+        linear::fp8_dequantize_weight_half(s, reinterpret_cast<__half*>(base + off), stream);
+      else
+        linear::fp8_dequantize_weight_bf16(s, reinterpret_cast<__nv_bfloat16*>(base + off), stream);
+    }
+    d = s;
+    d.codes = base + off;
+    d.scale = nullptr;
+    d.codes_f16 = to_half;
+    d.codes_fp8 = false;
+    off += bytes;
+  };
+  convert(dst.qkv, src.qkv, 0);
+  convert(dst.out, src.out, 1);
+  convert(dst.fc1, src.fc1, 2);
+  convert(dst.fc2, src.fc2, 3);
+  return dst;
+}
+}
 
 void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, int eval_count, float sigma,
                           const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
@@ -453,47 +705,138 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.active_layout(sigma);
   const bool control = controlnet::is_on(request, sigma);
+  DitClock setup_clk;
   // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
   if (control) controlnet::begin(model, request, layout, stream);
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
+  if (linear_2slot && (model.fp8_blocks || block_has_fp8(w.blocks[0])))
+    throw std::logic_error("fp8 resident blocks require RingMode::block streaming");
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
   if (model.resident_blocks < block_count) {
     const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
     PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
+    // DEBUG (TELA_DIT_RING_SLOTS=<n>): default 2. More slots let the copy stream run
+    // further ahead of compute, at the cost of one extra slot of VRAM.
+    static const int ring_slots = [] {
+      const char* v = std::getenv("TELA_DIT_RING_SLOTS");
+      const int n = v ? std::atoi(v) : 0;
+      return n > 0 ? n : 2;
+    }();
+    ring.emplace(model.stream_pieces, ring_slots, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
+  dit_profile().setup_ms += setup_clk.lap();
   gpu::PaceWindow pace_window;
+  DitProfile& prof = dit_profile();
+  const bool f32res_env = [] {
+    const char* v = std::getenv("TELA_DIT_F32RES");
+    return v && v[0] == '1';
+  }();
+  const bool fp16safe_env = [] {
+    // Default on: the validated V100 path is full FP16Safe (fp32 residual +
+    // fp16 Tensor Core math). TELA_DIT_FP16SAFE=0 restores the legacy path.
+    const char* v = std::getenv("TELA_DIT_FP16SAFE");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  bool f32res = f32res_env && b.h32 != nullptr && b.qkv_chunk == 0 && !control && model.ref_lora == nullptr &&
+                model.controlnet == nullptr && model.hessian_capture == nullptr && b.head_groups == 1 &&
+                !b.branch_streamed && !linear_2slot && model.plan.cache == nullptr &&
+                model.profile.precision.weights == linear::Format::bf16;
+  bool fp16safe = fp16safe_env && b.h32 != nullptr && b.qkv_chunk == 0 && !control && model.ref_lora == nullptr &&
+                  model.controlnet == nullptr && model.hessian_capture == nullptr && b.head_groups == 1 &&
+                  !b.branch_streamed && !linear_2slot && model.plan.cache == nullptr &&
+                  model.profile.precision.weights == linear::Format::bf16;
+  if (f32res || fp16safe) {
+    for (int i = 0; i < block_count && (f32res || fp16safe); ++i) {
+      const Block& blk = w.blocks[i];
+      for (int j = 0; j < 4; ++j)
+        if (!blk.branch[j].empty()) {
+          f32res = false;
+          fp16safe = false;
+          break;
+        }
+      if (fp16safe && (blk.qkv.bias != nullptr || blk.out.bias != nullptr || blk.fc1.bias != nullptr ||
+                       blk.fc2.bias != nullptr))
+        fp16safe = false;
+    }
+  }
+  if (f32res_env || fp16safe_env) {
+    static bool printed = false;
+    if (!printed) {
+      printed = true;
+      std::printf("[dit-f32res] active=%d rows=%d hidden=%d\n", int(f32res), layout.rows, hidden);
+      std::printf("[dit-fp16safe] active=%d rows=%d hidden=%d\n", int(fp16safe), layout.rows, hidden);
+      std::fflush(stdout);
+    }
+  }
+  const bool fp16safe_on = fp16safe;
+  const bool f32res_on = !fp16safe_on && f32res;
+  if (fp16safe_on || f32res_on) norm::bf16_to_f32(b.h, b.h32, std::size_t(layout.rows) * hidden, stream);
+  DitClock loop_clk;
   for (int block = 0; block < block_count; ++block) {
+    DitClock iter_clk;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (block < model.resident_blocks) {
-      run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
+      Block mat;
+      const Block* blk = &w.blocks[block];
+      if (model.fp8_blocks) {
+        mat = materialize_fp8_block(model, *blk, block, fp16safe_on, stream);
+        blk = &mat;
+      }
+      if (fp16safe_on)
+        run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream);
+      else if (f32res_on)
+        run_block_f32res(model, *blk, at, mod, attention, b.h, b.h32, stream);
+      else
+        run_block(model, *blk, at, mod, attention, b.h, stream, &layout);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
       run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base);
     } else {
-      auto guard = ring->lease(block - model.resident_blocks);
-      Block local =
-          rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
-      if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
-        model.branch_rebase_buf.clear();
-        const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[block];
-        const std::uintptr_t br_new = std::uintptr_t(guard.ptr) + round_up(w.block_bytes[block], std::size_t(256));
-        for (int j = 0; j < 4; ++j)
-          local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
+      DitClock clk;
+      {
+        auto guard = ring->lease(block - model.resident_blocks);
+        Block local =
+            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
+        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
+          model.branch_rebase_buf.clear();
+          const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[block];
+          const std::uintptr_t br_new = std::uintptr_t(guard.ptr) + round_up(w.block_bytes[block], std::size_t(256));
+          for (int j = 0; j < 4; ++j)
+            local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
+        }
+        prof.lease_ms += clk.lap();
+        Block mat;
+        const Block* blk = &local;
+        if (model.fp8_blocks) {
+          mat = materialize_fp8_block(model, local, block, fp16safe_on, stream);
+          blk = &mat;
+        }
+        if (fp16safe_on)
+          run_block_fp16safe(model, *blk, at, mod, attention, b.h, b.h32, stream);
+        else if (f32res_on)
+          run_block_f32res(model, *blk, at, mod, attention, b.h, b.h32, stream);
+        else
+          run_block(model, *blk, at, mod, attention, b.h, stream, &layout);
+        prof.call_ms += clk.lap();
       }
-      run_block(model, local, at, mod, attention, b.h, stream, &layout);
+      prof.release_ms += clk.lap();
     }
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
+    DitClock pace_clk;
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
     }
+    prof.pace_ms += pace_clk.lap();
+    prof.iter_ms += iter_clk.lap();
   }
+  if (fp16safe_on || f32res_on) norm::f32_to_bf16(b.h32, b.h, std::size_t(layout.rows) * hidden, stream);
+  prof.loop_ms += loop_clk.lap();
 }
 
 void run_dit_blocks(Model& model, const Request& request, int eval_idx, int eval_count, float sigma,
@@ -536,16 +879,30 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * curve_dim,
                                  std::size_t(curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
-                      stream);
+  const bool f32_head = (w.head.kind == HeadKind::plain && w.head.pdd_steps <= 1 && w.head_norm_f32 != nullptr &&
+                         w.head_adaln_f32 != nullptr && w.head_video_w_f32 != nullptr &&
+                         w.head.video_w == w.head.base_video_w &&
+                         (!w.has_audio || w.head.audio_w == w.head.base_audio_w) &&
+                         w.io.head_adaln == w.base_io.head_adaln &&
+                         w.io.head_adaln_bias == w.base_io.head_adaln_bias);
+  if (f32_head)
+    norm::project_adaln_f32(curve, int(mod.timesteps.size()), w.head_adaln_f32, w.io.head_adaln_bias, 2 * hidden,
+                            b.head_adaln, stream);
+  else
+    norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden,
+                        b.head_adaln, stream);
   const int v_rows = video->end - video->begin;
   const bool per_row_head = (b.video_head_t != nullptr && b.video_head_stride == v_rows);
   const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
   const std::int32_t* head_row_t = per_row_head ? (b.video_head_t + std::size_t(eval_idx) * b.video_head_stride) : nullptr;
   const StepInterval v_iv{sigma, sigma_next, request.shift_video, request.shift_video};
   const HeadView vh = select_head(w.head, false, v_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
-                  eps, shift, shift + hidden, vh.weight, vh.bias, video_in, b.head_rows, stream, head_row_t);
+  if (f32_head)
+    embed::run_head_f32(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm_f32, eps,
+                        shift, shift + hidden, w.head_video_w_f32, vh.bias, video_in, b.head_rows, stream, head_row_t);
+  else
+    embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
+                    eps, shift, shift + hidden, vh.weight, vh.bias, video_in, b.head_rows, stream, head_row_t);
   const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
                               ? b.latents.mask
                               : nullptr;
@@ -567,8 +924,13 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const float audio_shift_to = request.audio_scale == 1.f ? request.shift_video : request.shift_audio;
   const StepInterval a_iv{sigma, sigma_next, request.shift_video, audio_shift_to};
   const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin, w.head_norm,
-                  eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream);
+  if (f32_head && w.head_audio_w_f32 != nullptr)
+    embed::run_head_f32(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin,
+                        w.head_norm_f32, eps, ashift, ashift + hidden, w.head_audio_w_f32, ah.bias, audio_in,
+                        b.head_rows, stream);
+  else
+    embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin, w.head_norm,
+                    eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream);
   const float sigma_v = std::max(sigma, 1e-6f);
   const float sigma_a =
       request.audio_scale == 1.f ? sigma_v : shift_sigma(sigma_v, request.shift_video, request.shift_audio);
@@ -576,6 +938,38 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
                        denoised + b.latents.video_floats, stream);
 }
 
+}
+
+std::size_t fp8_block_dequant_bytes(const Weights& w) noexcept {
+  std::size_t best = 0;
+  for (const Block& blk : w.blocks) {
+    std::size_t off = 0;
+    for (const linear::Weight* lw : {&blk.qkv, &blk.out, &blk.fc1, &blk.fc2}) {
+      if (lw->rows <= 0 || lw->cols <= 0) continue;
+      off = round_up(off, std::size_t(256));
+      off += round_up(linear::weight_bytes(linear::Format::bf16, lw->rows, lw->cols), std::size_t(256));
+    }
+    best = std::max(best, off);
+  }
+  return best;
+}
+
+std::size_t fp8_fold_values_bytes(const Weights& w) noexcept {
+  std::size_t best = 0;
+  for (const Block& blk : w.blocks) {
+    for (const linear::Weight* lw : {&blk.qkv, &blk.out, &blk.fc1, &blk.fc2}) {
+      if (lw->rows > 0 && lw->cols > 0)
+        best = std::max(best, round_up(std::size_t(lw->rows) * std::size_t(lw->cols) * sizeof(float),
+                                       std::size_t(256)));
+    }
+  }
+  return best;
+}
+
+std::size_t fp8_fold_factors_bytes(const Model& model) noexcept {
+  std::size_t best = 0;
+  for (const lora::HostFactors& hf : model.fp8_fold) best = std::max(best, round_up(hf.storage.size(), std::size_t(256)));
+  return best;
 }
 
 namespace detail {
@@ -609,6 +1003,10 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark)
       out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, heads));
+    // Sol routes inside attend() on its own sm_70 kernels, so it needs the
+    // prep/route/CSR scratch rather than the Spark reblock workspace.
+    if (precision.dense == attn::Path::sol || precision.sparse == attn::Path::sol)
+      out.attn_ws = std::max(out.attn_ws, attn::sol_workspace_bytes(rows, heads));
   }
   out.attn_ws = round_up(out.attn_ws, std::size_t(256));
 
@@ -665,7 +1063,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   for (int i = 0; rows > 0 && i < block_count; ++i) {
     const Block& blk = w.blocks[i];
     scoped(ac, [&] {
-      const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), format, lin_path, blk.branch[0]);
+      const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), format, lin_path, blk.branch[0], k_f16_bit_qkv);
       if (out.qkv_chunk > 0) {
         ac.alloc_ws(out.attn_ws);
         const int len = std::min(out.qkv_chunk, rows);
@@ -691,7 +1089,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       }
     });
     scoped(oc, [&] {
-      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
+      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1], k_f16_bit_out);
       out_lin.chunk_rows = out.qkv_chunk;
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
@@ -730,6 +1128,20 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   out.attn_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_ac.total_bytes(), ac.total_bytes());
   out.out_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_oc.total_bytes(), oc.total_bytes());
   out.mlp_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_mc.total_bytes(), mc.total_bytes());
+  static const bool fp16safe_scratch = [] {
+    const char* v = std::getenv("TELA_DIT_FP16SAFE");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  if (fp16safe_scratch) {
+    const std::size_t qkv_b = round_up(std::size_t(std::max(rows, 1)) * 3 * k_inner * sizeof(__half), 256);
+    const std::size_t n1_b = round_up(std::size_t(std::max(rows, 1)) * hidden * sizeof(__half), 256);
+    out.attn_scratch = std::max(out.attn_scratch, n1_b + qkv_b + out.attn_ws + 1024);
+    const int mchunk = std::min(std::max(out.swiglu_chunk, 1), std::max(rows, 1));
+    const std::size_t gu_b = round_up(std::size_t(mchunk) * 2 * ffn * sizeof(__half), 256);
+    const std::size_t n2_b = round_up(std::size_t(mchunk) * hidden * sizeof(__half), 256);
+    out.mlp_scratch = std::max(out.mlp_scratch, n2_b + gu_b + 1024);
+    out.out_scratch = std::max(out.out_scratch, std::size_t(256));
+  }
   return out;
 }
 
@@ -952,6 +1364,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
+  DitClock clk;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows;
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
@@ -1003,8 +1416,45 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                           .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   nn::AdaNorm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
                     .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
+  // Scaled-domain fp16 chain: when TELA_F16_SPILL=1, out_proj and fc2 outputs
+  // live in a /16 domain (their GEMM inputs are scaled); the gate unscales them
+  // back into the real-domain residual stream (k_f16_domain). Each gate tracks
+  // its own chain so bisect masks (TELA_F16_LAYERS) can run one chain in fp16
+  // and the other in bf16 without domain mismatch.
+  static const int layer_mask_gate = [] {
+    const char* m = std::getenv("TELA_F16_LAYERS");
+    return m ? std::atoi(m) : 0xF;
+  }();
+  static const bool f16_chain = [] {
+    const char* v = std::getenv("TELA_F16_SPILL");
+    return v && v[0] == '1';
+  }();
+  // Main-DiT attention chain: qkv runs at /16 (its fp16 D + the Sol kernel's
+  // fp16 q/k/v conversion need the headroom), so its output is in a /16 domain
+  // and the gate/residual unscale x16. The MLP chain: fc2 runs at /16 (its
+  // output reaches ~501k), unscaled x16 by its gate.
+  static const bool fc2_f16 = [] {
+    const char* v = std::getenv("TELA_F16_FC2");
+    const bool spill = [] { const char* s = std::getenv("TELA_F16_SPILL"); return s && s[0] == '1'; }();
+    if (!spill) return false;
+    if (v) return std::atoi(v) >= 0;  // -1 disables fc2's fp16 path
+    return true;
+  }();
+  static const bool qkv_f16 = [] {
+    const char* m = std::getenv("TELA_F16_LAYERS");
+    const bool spill = [] { const char* s = std::getenv("TELA_F16_SPILL"); return s && s[0] == '1'; }();
+    if (!spill) return false;
+    const int mask = m ? std::atoi(m) : 0xF;
+    return (mask & (k_f16_bit_qkv | k_f16_bit_out)) == (k_f16_bit_qkv | k_f16_bit_out);
+  }();
+  const float attn_y_scale = qkv_f16 ? k_f16_domain : 1.f;
+  const float mlp_y_scale = fc2_f16 ? (k_f16_domain * 8.f) : 1.f;
+  (void)layer_mask_gate;
   const nn::Gate attn_gate = nn::Gate::ranged(h_t, table + 2 * hidden, stride, ranges, count, 0, row_mod);
-  const nn::Gate mlp_gate = nn::Gate::ranged(h_t, table + 5 * hidden, stride, ranges, count, 0, row_mod);
+  nn::Gate attn_gate_s = attn_gate;
+  attn_gate_s.y_scale = attn_y_scale;
+  nn::Gate mlp_gate = nn::Gate::ranged(h_t, table + 5 * hidden, stride, ranges, count, 0, row_mod);
+  mlp_gate.y_scale = mlp_y_scale;
 
   struct LayoutTap {
     hessian::Capture* capture = nullptr;
@@ -1019,17 +1469,21 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const nn::Tap block_tap = htap.tap(at.block * 4);
   RefPostCtx ref_post{model.ref_lora.get(), &ref_blk, &norm1, h, b.ref_branch_scratch};
 
-  const nn::Linear qkv_lin = make_linear(block.qkv, precision.weights, precision.linear, block.branch[0]);
+  const nn::Linear qkv_lin = make_linear(block.qkv, precision.weights, precision.linear, block.branch[0], k_f16_bit_qkv);
   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
                                   .post_needs_input = false};
+  const double t_pre = clk.lap();
   {
+    perf::state().phases.begin_attention(reinterpret_cast<perf::CUstream*>(stream));
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
     if (b.qkv_chunk > 0 && fused_quant)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
       run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+    perf::state().phases.end_attention(reinterpret_cast<perf::CUstream*>(stream));
   }
+  const double t_attn = clk.lap();
   g0.release();
 
   const bool fuse_gate = should_fuse_gate(model.profile);
@@ -1044,18 +1498,21 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
+    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1], k_f16_bit_out);
     out_lin.chunk_rows = b.qkv_chunk;
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
-    if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
+    if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate_s, out_hooks);
     else out_lin.forward(oc, attn_t, y_t, out_hooks);
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
     g1.release();
   }
+  const double t_out = clk.lap();
 
-  if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
+  if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden, .y_scale = attn_y_scale};
   ref_post.norm = &norm2;
 
   {
@@ -1073,6 +1530,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
@@ -1080,9 +1538,360 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
       nn::add_gated(mc, mlp_gate, y_t);
     }
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
     g23.release();
   }
+  const double t_mlp = clk.lap();
   if (ref_active) model.ref_lora->release(at.block, stream);
+  DitProfile& prof = dit_profile();
+  prof.pre_ms += t_pre, prof.attn_ms += t_attn, prof.out_ms += t_out, prof.mlp_ms += t_mlp, ++prof.blocks;
+}
+
+// FP16Safe-lite block path: keeps the DiT residual stream in float32 and
+// computes AdaNorm/gate-add in float32, while linears/attention/MLP still use
+// the existing bf16-storage fp16-GEMM chain. Used only for plain bf16 blocks
+// (no branches/refiner hooks/taps/controlnet/chunked qkv/reuse cache).
+void run_block_f32res(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
+                      const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  const gpu::Precision& precision = model.profile.precision;
+  DitClock clk;
+  const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h_bf16, stream);
+  const int n = rows.active_rows;
+  const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
+  const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
+  const norm::Range* ranges =
+      b.use_step_staging ? b.step_ranges : (b.ranges + std::size_t(at.step) * b.range_count);
+  const std::int32_t* row_mod =
+      b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
+                : nullptr;
+  const float* curve =
+      b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+  constexpr int stride = 6 * hidden;
+  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  const float* table = b.adaln;
+
+  static const bool fc2_f16 = [] {
+    const char* v = std::getenv("TELA_F16_FC2");
+    const bool spill = [] {
+      const char* s = std::getenv("TELA_F16_SPILL");
+      return s && s[0] == '1';
+    }();
+    if (!spill) return false;
+    if (v) return std::atoi(v) >= 0;
+    return true;
+  }();
+  static const bool qkv_f16 = [] {
+    const char* m = std::getenv("TELA_F16_LAYERS");
+    const bool spill = [] {
+      const char* s = std::getenv("TELA_F16_SPILL");
+      return s && s[0] == '1';
+    }();
+    if (!spill) return false;
+    const int mask = m ? std::atoi(m) : 0xF;
+    return (mask & (k_f16_bit_qkv | k_f16_bit_out)) == (k_f16_bit_qkv | k_f16_bit_out);
+  }();
+  const float attn_y_scale = qkv_f16 ? k_f16_domain : 1.f;
+  const float mlp_y_scale = fc2_f16 ? (k_f16_domain * 8.f) : 1.f;
+
+  const double t_pre = clk.lap();
+  {
+    perf::state().phases.begin_attention(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream);
+    // b.y is free during attention; use it for the norm1 activations so the
+    // existing attn_scratch sizing stays valid.
+    norm::ada_norm_f32res(b.y, h32, block.norm1, eps, table, table + hidden, stride, ranges, count, row_mod, 0, n,
+                          hidden, false, stream);
+    nn::Linear qkv_lin = make_linear(block.qkv, precision.weights, precision.linear, block.branch[0], k_f16_bit_qkv);
+    auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
+    qkv_lin.forward(ac, nn::Tensor<const __nv_bfloat16>{b.y, n, hidden}, qkv_full.slice(0, n));
+    auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
+    attn::Args args{.qkv = qkv_full.data,
+                    .q_norm = block.q_norm,
+                    .k_norm = block.k_norm,
+                    .rope = b.rope,
+                    .eps = eps,
+                    .rows = at.layout->rows,
+                    .heads = heads,
+                    .device = gpu::device(model.profile.facts),
+                    .path = precision.dense,
+                    .workspace = attn_ws.data,
+                    .workspace_bytes = attn_ws.bytes,
+                    .out = b.attn};
+    const attn::Plan plan =
+        plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+    if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+    attn::attend(args, plan, stream);
+    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+    perf::state().phases.end_attention(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_attn = clk.lap();
+
+  {
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
+    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1], k_f16_bit_out);
+    nn::Tensor<const __nv_bfloat16> attn_t{b.attn, n, k_inner};
+    nn::Tensor<__nv_bfloat16> y_t{b.y, n, hidden};
+    out_lin.forward(oc, attn_t, y_t);
+    norm::gate_add_f32(h32, y_t.data, table + 2 * hidden, stride, ranges, count, row_mod, 0, n, hidden,
+                       attn_y_scale, stream);
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_out = clk.lap();
+
+  {
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream);
+    // b.attn is free after out_proj; hold the norm2 activations there.
+    norm::ada_norm_f32res(b.attn, h32, block.norm2, eps, table + 3 * hidden, table + 4 * hidden, stride, ranges,
+                          count, row_mod, 0, n, hidden, false, stream);
+    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
+                                 block.branch[3], b.swiglu_chunk, b.swiglu_quant);
+    nn::Tensor<const __nv_bfloat16> x_norm2_t{b.attn, n, hidden};
+    nn::Tensor<__nv_bfloat16> y_t{b.y, n, hidden};
+    mlp.forward(mc, x_norm2_t, y_t, nn::MlpHooks{});
+    norm::gate_add_f32(h32, y_t.data, table + 5 * hidden, stride, ranges, count, row_mod, 0, n, hidden,
+                       mlp_y_scale, stream);
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_mlp = clk.lap();
+  DitProfile& prof = dit_profile();
+  prof.pre_ms += t_pre, prof.attn_ms += t_attn, prof.out_ms += t_out, prof.mlp_ms += t_mlp, ++prof.blocks;
+}
+
+// Full FP16Safe-lite block path: fp32 residual stream + fp32 AdaNorm/gates,
+// fp16 intermediate tensors (norm outputs, qkv, attention out, fc1/gate_up,
+// swiglu/act, out/fc2 outputs) with the same /16, /16, /8 power-of-two scale
+// domains as ComfyUI FP16Safe. Uses the Sol attention fp16 in/out path.
+void run_block_fp16safe(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
+                        const plan::Settings& attention, __nv_bfloat16* h_bf16, float* h32, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  const gpu::Precision& precision = model.profile.precision;
+  DitClock clk;
+  const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h_bf16, stream);
+  const int n = rows.active_rows;
+  const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
+  const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
+  const norm::Range* ranges =
+      b.use_step_staging ? b.step_ranges : (b.ranges + std::size_t(at.step) * b.range_count);
+  const std::int32_t* row_mod =
+      b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
+                : nullptr;
+  const float* curve =
+      b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+  constexpr int stride = 6 * hidden;
+  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  const float* table = b.adaln;
+  constexpr float attn_scale = k_f16_domain;            // qkv input /16, out_proj /16
+  constexpr float mlp_scale = k_f16_domain * 8.f;       // swiglu /16 and fc2 /8 folded to /128
+  auto f16_gemm = [&](const linear::Weight& w, const __half* x, __half* y, int m, int out_cols, int in_cols,
+                      std::int64_t ldx = 0) {
+    if (!linear::f16_gemm_f16io(w.codes, w.codes_f16, x, y, m, out_cols, in_cols, ldx, stream))
+      throw std::runtime_error("fp16safe: fp16 GEMM setup failed");
+  };
+  static const bool dbg = [] {
+    const char* v = std::getenv("TELA_FP16SAFE_DEBUG");
+    return v && v[0] == '1';
+  }();
+  if (dbg && at.block == 0 && at.step == 0) {
+    std::printf("[fp16safe-dbg] weights codes_f16 qkv=%d out=%d fc1=%d fc2=%d codes=%p/%p/%p/%p\n",
+                int(block.qkv.codes_f16), int(block.out.codes_f16), int(block.fc1.codes_f16),
+                int(block.fc2.codes_f16), block.qkv.codes, block.out.codes, block.fc1.codes, block.fc2.codes);
+    std::fflush(stdout);
+    static bool once32 = false;
+    if (!once32) {
+      once32 = true;
+      const std::size_t cnt = std::size_t(n) * hidden;
+      std::vector<float> hf(cnt);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CUDA_CHECK(cudaMemcpy(hf.data(), h32, cnt * sizeof(float), cudaMemcpyDeviceToHost));
+      std::size_t hbad = 0, hbig = 0;
+      std::size_t fbad = cnt, fbig = cnt;
+      float hmx = 0.f;
+      for (std::size_t i = 0; i < cnt; ++i) {
+        const float v = hf[i];
+        if (!std::isfinite(v)) { if (fbad == cnt) fbad = i; ++hbad; continue; }
+        const float a = std::fabs(v);
+        if (fbad == cnt && a > 1e6f) fbad = i;
+        if (fbig == cnt && a > 16.f) fbig = i;
+        if (a > 1e6f) ++hbig;
+        hmx = std::max(hmx, a);
+      }
+      std::printf("[fp16safe-dbg] h32 full bad=%zu big1e6=%zu max=%.2f first_bad=%zu first_big16=%zu\n", hbad, hbig,
+                  hmx, fbad, fbig);
+      std::fflush(stdout);
+    }
+  }
+  auto check16 = [&](const char* tag, const __half* p, std::size_t count) {
+    if (!dbg || p == nullptr) return;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::size_t bad = 0;
+    float mx = 0.f;
+    const std::size_t chunk = std::min<std::size_t>(count, 2048);
+    std::vector<__half> buf(chunk);
+    for (int part = 0; part < 4; ++part) {
+      const std::size_t off = (count > chunk) ? (count - chunk) * std::size_t(part) / 3 : 0;
+      CUDA_CHECK(cudaMemcpy(buf.data(), p + off, chunk * sizeof(__half), cudaMemcpyDeviceToHost));
+      for (std::size_t i = 0; i < chunk; ++i) {
+        const float f = __half2float(buf[i]);
+        if (!std::isfinite(f))
+          ++bad;
+        else
+          mx = std::max(mx, std::fabs(f));
+      }
+      if (count <= chunk) break;
+    }
+    if (bad || mx > 12000.f || (at.block == 0 && at.step == 0 && (tag[0] == 'n' || std::strcmp(tag, "qkv") == 0)))
+      std::printf("[fp16safe-dbg] step=%d block=%d %s bad=%zu max=%.1f\n", at.step, at.block, tag, bad, mx);
+  };
+
+  const double t_pre = clk.lap();
+  {
+    perf::state().phases.begin_attention(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream);
+    auto norm1_t = ac.alloc<__half>(n, hidden);
+    auto qkv16 = ac.alloc<__half>(at.layout->rows, 3 * k_inner);
+    auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
+    __half* norm1 = norm1_t.data;
+    norm::ada_norm_f32res_f16(norm1, h32, block.norm1, eps, table, table + hidden, stride, ranges, count, row_mod, 0,
+                              n, hidden, false, 1.f / attn_scale, stream);
+    check16("norm1", norm1, std::size_t(n) * hidden);
+    if (dbg && at.block == 0 && at.step == 0) {
+      static bool once_n = false;
+      if (!once_n) {
+        once_n = true;
+        const std::size_t cnt = std::size_t(n) * hidden;
+        std::vector<__half> nb(cnt);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(nb.data(), norm1, cnt * sizeof(__half), cudaMemcpyDeviceToHost));
+        std::size_t bad = 0, first_bad = cnt, first_big = cnt;
+        float mx = 0.f;
+        for (std::size_t i = 0; i < cnt; ++i) {
+          const float f = __half2float(nb[i]);
+          if (!std::isfinite(f)) { if (first_bad == cnt) first_bad = i; ++bad; continue; }
+          const float a = std::fabs(f);
+          if (first_big == cnt && a > 100.f) first_big = i;
+          mx = std::max(mx, a);
+        }
+        std::vector<float> tb(std::size_t(modalities) * stride);
+        CUDA_CHECK(cudaMemcpy(tb.data(), table, tb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float tmx = 0.f; std::size_t tbig = tb.size();
+        for (std::size_t i = 0; i < tb.size(); ++i) {
+          const float a = std::fabs(tb[i]);
+          if (tbig == tb.size() && a > 1e4f) tbig = i;
+          tmx = std::max(tmx, a);
+        }
+        std::printf("[fp16safe-dbg] norm1 full bad=%zu max=%.2f first_bad=%zu(row=%zu) first_big100=%zu(row=%zu) "
+                    "table_max=%.1f table_big=%zu(count=%d stride=%d)\n",
+                    bad, mx, first_bad, first_bad / hidden, first_big, first_big / hidden, tmx, tbig, count, stride);
+        std::fflush(stdout);
+      }
+    }
+    f16_gemm(block.qkv, norm1, qkv16.data, n, 3 * k_inner, hidden);
+    check16("qkv", qkv16.data, std::size_t(n) * 3 * k_inner);
+    if (dbg && at.block == 0 && at.step == 0) {
+      static bool once_qkv = false;
+      if (!once_qkv) {
+        once_qkv = true;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int cols = 3 * k_inner;
+        const int chunk_rows = 32;
+        std::vector<__half> qb(std::size_t(chunk_rows) * cols);
+        bool found = false;
+        float gmax = 0.f;
+        for (int r0 = 0; r0 < n && !found; r0 += chunk_rows) {
+          const int nr = std::min(chunk_rows, n - r0);
+          CUDA_CHECK(cudaMemcpy(qb.data(), qkv16.data + std::size_t(r0) * cols, std::size_t(nr) * cols * sizeof(__half),
+                                cudaMemcpyDeviceToHost));
+          for (int r = 0; r < nr && !found; ++r) {
+            for (int c = 0; c < cols; ++c) {
+              const float f = __half2float(qb[std::size_t(r) * cols + c]);
+              if (!std::isfinite(f)) {
+                std::vector<__half> nrow(hidden);
+                CUDA_CHECK(cudaMemcpy(nrow.data(), norm1 + std::size_t(r0 + r) * hidden, hidden * sizeof(__half),
+                                      cudaMemcpyDeviceToHost));
+                float nmx = 0.f;
+                for (int cc = 0; cc < hidden; ++cc) nmx = std::max(nmx, std::fabs(__half2float(nrow[cc])));
+                std::printf("[fp16safe-dbg] qkv first bad row=%d col=%d val=%f global_max=%.1f norm1row_max=%.3f\n",
+                            r0 + r, c, f, gmax, nmx);
+                std::fflush(stdout);
+                found = true;
+                break;
+              }
+              gmax = std::max(gmax, std::fabs(f));
+            }
+          }
+        }
+        if (!found) std::printf("[fp16safe-dbg] qkv scan all finite max=%.1f\n", gmax);
+        std::fflush(stdout);
+      }
+    }
+    attn::Args args{};
+    args.qkv = reinterpret_cast<const __nv_bfloat16*>(qkv16.data);
+    args.q_norm = block.q_norm;
+    args.k_norm = block.k_norm;
+    args.rope = b.rope;
+    args.eps = eps;
+    args.rows = at.layout->rows;
+    args.heads = heads;
+    args.device = gpu::device(model.profile.facts);
+    args.path = precision.dense;
+    args.workspace = attn_ws.data;
+    args.workspace_bytes = attn_ws.bytes;
+    args.out = reinterpret_cast<__nv_bfloat16*>(b.attn);
+    args.qkv_fp16 = true;
+    args.out_fp16 = true;
+    const attn::Plan plan =
+        plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+    if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+    attn::attend(args, plan, stream);
+    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+    check16("attn", reinterpret_cast<const __half*>(b.attn), std::size_t(n) * k_inner);
+    perf::state().phases.end_attention(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_attn = clk.lap();
+
+  {
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
+    (void)oc;
+    const __half* attn16 = reinterpret_cast<const __half*>(b.attn);
+    __half* out16 = reinterpret_cast<__half*>(b.y);
+    f16_gemm(block.out, attn16, out16, n, hidden, k_inner);
+    check16("out16", out16, std::size_t(n) * hidden);
+    norm::gate_add_f32_f16(h32, out16, table + 2 * hidden, stride, ranges, count, row_mod, 0, n, hidden, attn_scale,
+                           stream);
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_out = clk.lap();
+
+  // MLP in chunks of b.swiglu_chunk rows; b.attn holds norm2 (fp16), b.y holds
+  // the fc2 fp16 output, and the mc scratch holds the in-place swiglu gate_up.
+  const int m_chunk = std::max(1, (b.swiglu_chunk > 0) ? std::min(b.swiglu_chunk, n) : n);
+  for (int begin = 0; begin < n; begin += m_chunk) {
+    const int nc = std::min(m_chunk, n - begin);
+    perf::state().phases.begin_linear(reinterpret_cast<perf::CUstream*>(stream));
+    nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream);
+    auto norm2_t = mc.alloc<__half>(nc, hidden);
+    auto gate_up = mc.alloc<__half>(nc, 2 * ffn);
+    __half* norm2 = norm2_t.data;
+    norm::ada_norm_f32res_f16(norm2, h32, block.norm2, eps, table + 3 * hidden, table + 4 * hidden, stride, ranges,
+                              count, row_mod, begin, nc, hidden, false, 1.f, stream);
+    check16("norm2", norm2, std::size_t(nc) * hidden);
+    f16_gemm(block.fc1, norm2, gate_up.data, nc, 2 * ffn, hidden);
+    check16("fc1", gate_up.data, std::size_t(nc) * 2 * ffn);
+    norm::swiglu_f16(gate_up.data, gate_up.data, nc, ffn, 2 * ffn, mlp_scale, stream);
+    __half* out16 = reinterpret_cast<__half*>(b.y);
+    f16_gemm(block.fc2, gate_up.data, out16, nc, hidden, ffn, std::int64_t(2) * ffn);
+    check16("fc2", out16, std::size_t(nc) * hidden);
+    norm::gate_add_f32_f16(h32 + std::size_t(begin) * hidden, out16, table + 5 * hidden, stride, ranges, count,
+                           row_mod, begin, nc, hidden, mlp_scale, stream);
+    perf::state().phases.end_linear(reinterpret_cast<perf::CUstream*>(stream));
+  }
+  const double t_mlp = clk.lap();
+  DitProfile& prof = dit_profile();
+  prof.pre_ms += t_pre, prof.attn_ms += t_attn, prof.out_ms += t_out, prof.mlp_ms += t_mlp, ++prof.blocks;
 }
 
 }
@@ -1137,6 +1946,27 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
 
   const nn::Tensor<bf16> x{x_ptr, rows, hidden}, attn_t{attn_ptr, rows, k_inner}, y_t{y_ptr, rows, hidden};
   const nn::Gate g_one = nn::Gate::ranged(x, b.ones, 0, b.text_range, 1);
+  // Scaled-domain fp16 chain (TELA_F16_SPILL=1) is only safe for the resident
+  // refiner: the offloaded path stages every weight into the same d_lin buffer,
+  // and the fp16 path's pointer-keyed WeightCache would return the first weight's
+  // conversion for the next layer. Keep the offloaded (default) refiner in the
+  // real-domain bf16 path; it only processes the few text rows, so the cost is
+  // negligible. For the resident path the condition_proj output lives in a /16
+  // domain (fp16 GEMM input/output prescale), so the gates keep the residual in
+  // /16: out_proj is already /16 -> *1; fc2 is /128 (swiglu /16 x fc2 /8)
+  // -> *8. The final refiner RMSNorm is scale-invariant, so the uniform /16
+  // factor cancels.
+  static const bool ref_f16_env = [] {
+    const char* v = std::getenv("TELA_F16_SPILL");
+    return v && v[0] == '1';
+  }();
+  const bool ref_f16 = ref_f16_env && !offloaded;
+  nn::Gate g_one_attn = g_one;
+  nn::Gate g_one_mlp = g_one;
+  if (ref_f16) {
+    g_one_attn.y_scale = 1.f;
+    g_one_mlp.y_scale = 8.f;
+  }
   nn::Ctx ac = nn::Ctx::over(ac_ptr, ac_bytes, stream);
   nn::Ctx oc = nn::Ctx::over(oc_ptr, oc_bytes, stream);
   nn::Ctx mc = nn::Ctx::over(mc_ptr, mc_bytes, stream);
@@ -1159,7 +1989,24 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   };
   {
     auto s = ac.scope();
-    make_linear(stage_w(w.condition, d_lin), format, path, w.condition_branch).forward(ac, {states, rows, text_dim}, x);
+    if (std::getenv("TELA_F16_DEBUG")) {
+      gpu::sync_setup(stream);
+      double smax = 0;
+      std::size_t sc = std::size_t(rows) * text_dim;
+      std::vector<bf16> probe((std::min<std::size_t>)(sc, 65536));
+      CUDA_CHECK(cudaMemcpy(probe.data(), states, probe.size() * 2, cudaMemcpyDeviceToHost));
+      std::size_t snan = 0, sinf = 0;
+      for (std::size_t j = 0; j < probe.size(); ++j) {
+        const float f = __bfloat162float(probe[j]);
+        if (std::isnan(f)) ++snan;
+        else if (std::isinf(f)) ++sinf;
+        else smax = (std::max)(smax, std::abs(double(f)));
+      }
+      std::printf("[states-dbg] rows=%d max=%.2f nan=%zu inf=%zu\n", rows, smax, snan, sinf);
+      std::fflush(stdout);
+    }
+    make_linear(stage_w(w.condition, d_lin), format, path, w.condition_branch, k_f16_bit_other, ref_f16)
+        .forward(ac, {states, rows, text_dim}, x);
   }
 
   for (const RefinerBlock& block : w.refiner) {
@@ -1171,7 +2018,8 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     {
       auto s = ac.scope();
       auto qkv = ac.alloc<bf16>(rows, 3 * k_inner);
-      make_linear(stage_w(block.qkv, d_lin), format, path, block.branch[0]).forward(ac, n1, x, qkv);
+      make_linear(stage_w(block.qkv, d_lin), format, path, block.branch[0], k_f16_bit_qkv, ref_f16)
+          .forward(ac, n1, x, qkv);
       auto ws = ac.alloc_ws(attn_ws_bytes);
       const attn::Args args{.qkv = qkv.data, .q_norm = q_norm, .k_norm = k_norm, .rope = b.text_rope, .eps = eps,
                             .rows = rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -1181,8 +2029,9 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     }
     {
       auto s = oc.scope();
-      make_linear(stage_w(block.out, d_lin), format, path, block.branch[1]).forward(oc, attn_t, y_t);
-      nn::add_gated(oc, g_one, y_t);
+      make_linear(stage_w(block.out, d_lin), format, path, block.branch[1], k_f16_bit_out, ref_f16)
+          .forward(oc, attn_t, y_t);
+      nn::add_gated(oc, g_one_attn, y_t);
     }
 
     const std::size_t fc1_b = round_up(linear::weight_bytes(format, block.fc1.rows, block.fc1.cols), std::size_t(256));
@@ -1190,19 +2039,35 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     if (!offloaded || avail_lin >= fc1_b + fc2_b) {
       auto s = mc.scope();
       make_mlp(stage_w(block.fc1, d_lin), stage_w(block.fc2, d_lin + fc1_b), format, path, block.branch[2],
-               block.branch[3], 0, b.swiglu_quant)
+               block.branch[3], 0, b.swiglu_quant, ref_f16)
           .forward(mc, n2, x, y_t);
     } else {
       for (int begin = 0; begin < rows; begin += mlp_rows) {
         auto s = mc.scope();
         const int n = std::min(mlp_rows, rows - begin);
         auto fc1_buf = mc.alloc<bf16>(n, 2 * ffn);
-        make_linear(stage_w(block.fc1, d_lin), format, path, block.branch[2]).forward_slice(mc, n2, x, begin, n, fc1_buf);
-        const nn::Linear fc2_lin = make_linear(stage_w(block.fc2, d_lin), format, path, block.branch[3]);
-        fc2_lin.forward_coded(mc, fc2_lin.quantize(mc, fc1_buf, linear::Input::swiglu), y_t.slice(begin, n));
+        make_linear(stage_w(block.fc1, d_lin), format, path, block.branch[2], k_f16_bit_fc1, ref_f16)
+            .forward_slice(mc, n2, x, begin, n, fc1_buf);
+        const nn::Linear fc2_lin =
+            make_linear(stage_w(block.fc2, d_lin), format, path, block.branch[3], k_f16_bit_other, ref_f16);
+        if (g_one_mlp.y_scale != 1.f && format == linear::Format::bf16) {
+          auto ws = mc.alloc_ws(linear::bf16::coded_bytes(linear::Input::swiglu, n, fc2_lin.in_features()));
+          const linear::Coded raw = linear::bf16::quantize_scaled(
+              linear::Input::swiglu, fc1_buf.data, n, fc2_lin.in_features(), ws.data, stream, k_f16_domain);
+          const nn::CodedTensor fc2_in{.codes = const_cast<void*>(raw.codes),
+                                       .format = linear::Format::bf16,
+                                       .path = linear::Path::base,
+                                       .rows = raw.rows,
+                                       .cols = raw.cols,
+                                       .plain = fc1_buf,
+                                       .plain_kind = linear::Input::swiglu};
+          fc2_lin.forward_coded(mc, fc2_in, y_t.slice(begin, n));
+        } else {
+          fc2_lin.forward_coded(mc, fc2_lin.quantize(mc, fc1_buf, linear::Input::swiglu), y_t.slice(begin, n));
+        }
       }
     }
-    nn::add_gated(mc, g_one, y_t);
+    nn::add_gated(mc, g_one_mlp, y_t);
   }
   refiner_norm(w.refiner_norm, b, (apply_dial && b.dial_shift) ? b.dial_shift : b.zeros).forward(ac, x, {text, rows, hidden});
 }
@@ -1226,10 +2091,18 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   if (eval_idx < 0 || eval_idx >= eval_count || eval.step < 0 || std::size_t(eval.step) >= request.sigmas.size())
     throw std::runtime_error("evaluate: step out of range for request.sigmas");
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
+  DitProfile& prof = dit_profile();
+  ++prof.evals;
+  DitClock clk;
   const Modulation mod = assign_modulation(request, eval.sigma, diff_threshold_for_step(request, eval.step));
+  const double t_mod = clk.lap();
   embed_layout_inputs(w, b, request, eval.sigma, x_in, stream);
+  const double t_embed = clk.lap();
   run_dit_blocks(model, request, eval_idx, eval_count, eval.sigma, mod, attention, stream);
+  const double t_blocks = clk.lap();
   capture_head_outputs(w, b, request, eval_idx, eval.sigma, eval.sigma_next, mod, x_in, denoised, capture, stream);
+  const double t_head = clk.lap();
+  prof.mod_ms += t_mod, prof.embed_ms += t_embed, prof.blocks_ms += t_blocks, prof.head_ms += t_head;
 }
 
 }

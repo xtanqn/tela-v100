@@ -51,6 +51,20 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
     swap_row_halves(swapped.data(), linear.rows, view.bytes / std::size_t(linear.rows));
     upload(l, to, swapped.data(), swapped.size());
   };
+  if (stored == Format::fp8) {
+    // comfy_quant fp8: e4m3 codes upload directly; the per-tensor f32 scale
+    // (scalar) is broadcast across the int8-layout per-row scale region that
+    // the dequantize kernel reads.
+    upload_raw(dst.codes, codes);
+    if (dst.scale) {
+      const TensorView& sc = res.file->at(res.name + "_scale");
+      float scale_value = 0.f;
+      std::memcpy(&scale_value, sc.data, sizeof(float));
+      std::vector<float> row_scales(std::size_t(linear.rows), scale_value);
+      upload(l, dst.scale, row_scales.data(), row_scales.size() * sizeof(float));
+    }
+    return;
+  }
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
@@ -72,7 +86,7 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
 
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
   const Format stored = check_linear(l, linear);
-  const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
+  const bool is_patched = target != Format::fp8 && lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
   if (l.block_host_direct && l.block_borrow && is_copy && (target == Format::bf16 || target == Format::int8) &&
       l.checkpoint_owner) {
@@ -105,9 +119,37 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   const std::vector<lora::Factors> factors =
       lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
   lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
-  const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
-  linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
-                          out, l.stream);
+  linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
+  // Default on with the default FP16Safe path: bf16 footprint, fp16 contents.
+  // The Ring transfers fp16 weights so the fp16 GEMM path reads them directly -
+  // no per-step bf16->fp16 conversion on the GPU. Independent from the
+  // compute-path switch (TELA_F16_SPILL): when weights are spilled as fp16,
+  // EVERY bf16 consumer must read them through the fp16 GEMM path, so an
+  // explicit TELA_DIT_FP16SAFE=0 or TELA_F16_SPILL_W=0 keeps the bf16 spill.
+  const bool f16_spill = fp16_spill_enabled();
+  if (f16_spill && target == Format::bf16) {
+    linear::bf16::quantize_weight_f16(l.values, out, l.stream);
+    // Mark the spill as fp16: fp16 GEMMs read it directly, bf16 kernels are
+    // forbidden from touching it (they would misread the bit patterns).
+    out.codes_f16 = true;
+    // Debug: verify the fp16 spill content on the first two weights.
+    static int spill_dump = 0;
+    if (std::getenv("TELA_F16_DEBUG") && spill_dump < 2) {
+      ++spill_dump;
+      gpu::sync_setup(l.stream);
+      std::vector<__half> probe(16);
+      CUDA_CHECK(cudaMemcpy(probe.data(), out.codes, 32, cudaMemcpyDeviceToHost));
+      std::vector<float> src(16);
+      CUDA_CHECK(cudaMemcpy(src.data(), l.values, 64, cudaMemcpyDeviceToHost));
+      std::printf("[spill-dbg] %s rows=%d cols=%d src[0..3]=%.4f/%.4f/%.4f/%.4f spill[0..3]=%.4f/%.4f/%.4f/%.4f\n",
+                  linear.key.c_str(), out.rows, out.cols, src[0], src[1], src[2], src[3],
+                  __half2float(probe[0]), __half2float(probe[1]), __half2float(probe[2]), __half2float(probe[3]));
+      std::fflush(stdout);
+    }
+  } else {
+    linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
+                            out, l.stream);
+  }
   return out;
 }
 
@@ -310,11 +352,36 @@ const float* upload_adaln_bias(const Load& l, const std::string& name, std::int6
   return upload_bias_with_fold(l, name, count, lora_key, true, false);
 }
 
+bool fp16_spill_enabled() {
+  if (const char* v = std::getenv("TELA_F16_SPILL_W")) return v[0] == '1';
+  const char* s = std::getenv("TELA_DIT_FP16SAFE");
+  return !(s && (s[0] == '0' || s[0] == 'f' || s[0] == 'F' || s[0] == 'n' || s[0] == 'N'));
+}
+
 linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
   const std::size_t scales = linear::weight_bytes(format, rows, 0);
   const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
   auto* bytes = static_cast<std::byte*>(memory);
-  return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
+  linear::Weight w{.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr,
+                    .rows = rows, .cols = cols};
+  w.codes_fp8 = (format == Format::fp8);
+  return w;
+}
+
+bool all_block_gemms_fp8(const Load& l, const H3Linears& h3_lin) {
+  for (const lora::Linear& lin : h3_lin.block_gemms()) {
+    const std::string rel = strip_diffusion_prefix(lin.key);
+    const std::string name = std::string(l.root) + rel + ".weight";
+    if (!l.file.has(name)) return false;
+    const TensorView& wv = l.file.at(name);
+    if (wv.dtype != Dtype::f8_e4m3 || wv.shape.size() != 2 || wv.shape[0] != lin.rows || wv.shape[1] != lin.cols)
+      return false;
+    const std::string sc_name = std::string(l.root) + rel + ".weight_scale";
+    if (!l.file.has(sc_name)) return false;
+    const TensorView& sv = l.file.at(sc_name);
+    if (sv.dtype != Dtype::f32 || !sv.shape.empty()) return false;
+  }
+  return true;
 }
 
 Format check_linear(const Load& l, const lora::Linear& linear) {
@@ -326,6 +393,12 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   if (dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32) {
     ::tela::expect_float(*res.file, res.name, shape);
     return Format::bf16;
+  }
+  if (dtype == Dtype::f8_e4m3) {
+    // comfy_quant fp8 W8A8: per-tensor f32 scale named weight_scale (scalar).
+    ::tela::expect_tensor(*res.file, res.name, Dtype::f8_e4m3, shape);
+    ::tela::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {});
+    return Format::fp8;
   }
   ::tela::expect_tensor(*res.file, res.name, Dtype::i8, shape);
   ::tela::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
@@ -556,14 +629,28 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   }
 }
 
+const float* load_fp32_weight(const detail::Load& l, const lora::Linear& linear) {
+  const std::string rel = detail::strip_diffusion_prefix(linear.key);
+  if (!lora::has_entries(l.stack, lora::Apply::fold, linear.key))
+    return detail::upload<float>(l, rel + ".weight", {linear.rows, linear.cols});
+  detail::load_folded_fp32(l, linear);
+  if (l.uploader) l.uploader->drain();
+  const std::size_t count = std::size_t(linear.rows) * std::size_t(linear.cols);
+  void* dst = l.alloc(count * sizeof(float));
+  CUDA_CHECK(cudaMemcpyAsync(dst, l.values, count * sizeof(float), cudaMemcpyDeviceToDevice, l.stream));
+  return static_cast<const float*>(dst);
+}
+
 void load_output_head(const detail::Load& l, std::string_view prefix, int out_dim, int pdd_steps,
-                      const __nv_bfloat16*& weight, const float*& bias, bool allow_missing_bias = false) {
+                      const __nv_bfloat16*& weight, const float*& bias, bool allow_missing_bias = false,
+                      const float** fp32_weight = nullptr) {
   using bf16 = __nv_bfloat16;
   const std::string key = "diffusion_model." + std::string(prefix);
   const std::string w_name = std::string(prefix) + ".weight", b_name = std::string(prefix) + ".bias";
   const lora::Linear lin{key, std::max(1, pdd_steps) * out_dim, hidden, out_dim, lora::BranchKind::shadow_fold, true};
   if (pdd_steps <= 1) {
     weight = detail::load_bf16_weight(l, lin);
+    if (fp32_weight != nullptr) *fp32_weight = load_fp32_weight(l, lin);
     bias = detail::upload_bias_with_fold(l, b_name, out_dim, key, false, allow_missing_bias);
     return;
   }
@@ -620,15 +707,19 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     w.io.audio_patch_bias = detail::upload_bias_with_fold(l, "audio_patch_proj.bias", hidden, ap.key);
   }
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
+  w.head_norm_f32 = detail::upload<float>(l, "final_layer.norm.weight", {hidden});
   const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
                         lora::BranchKind::shadow_fold, true};
   w.io.head_adaln = detail::load_bf16_weight(l, ha);
+  w.head_adaln_f32 = load_fp32_weight(l, ha);
   w.io.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden, ha.key);
   w.base_io = w.io;
 
-  load_output_head(l, "final_layer.video_out", video_in, w.head.pdd_steps, w.head.video_w, w.head.video_b);
+  load_output_head(l, "final_layer.video_out", video_in, w.head.pdd_steps, w.head.video_w, w.head.video_b, false,
+                   &w.head_video_w_f32);
   if (w.has_audio)
-    load_output_head(l, "final_layer.audio_out", audio_in, w.head.pdd_audio_steps, w.head.audio_w, w.head.audio_b, true);
+    load_output_head(l, "final_layer.audio_out", audio_in, w.head.pdd_audio_steps, w.head.audio_w, w.head.audio_b, true,
+                     &w.head_audio_w_f32);
   w.head.base_video_w = w.head.video_w;
   w.head.base_video_b = w.head.video_b;
   w.head.base_audio_w = w.head.audio_w;
@@ -664,7 +755,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
 
   std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
   std::size_t refiner_cond_bytes = 0;
-  const Format target = model.profile.precision.weights;
+  const Format target = model.fp8_blocks ? Format::fp8 : model.profile.precision.weights;
 
   for (const lora::Linear& lin : h3_lin.block_gemms()) {
     const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
@@ -678,7 +769,9 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
     plan.blk_value_bytes = std::max(plan.blk_value_bytes, vbytes);
     plan.blk_stage_bytes = std::max(plan.blk_stage_bytes, sbytes);
     plan.blk_factor_bytes = std::max(plan.blk_factor_bytes, fbytes);
-    if (fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
+    // FP8 resident blocks always go through the staged load path so the heap
+    // owns compact 1-byte blocks (avoiding the file-backed host_direct borrow).
+    if (target == Format::fp8 || fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
   }
 
   for (const lora::Linear& lin : h3_lin.block_adalns()) {
@@ -743,7 +836,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
         plan.adaln_stage_bytes, plan.adaln_factor_bytes, t_load_start, plan.expected_branch_bytes,
         plan.branch_non_block_bytes);
   } else {
-    const Format target = model.profile.precision.weights;
+    const Format target = model.fp8_blocks ? Format::fp8 : model.profile.precision.weights;
     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
     const std::size_t fold_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
     const std::size_t fold_scratch =
@@ -838,8 +931,33 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
   const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  model.fp8_blocks = false;
+  {
+    const char* env = std::getenv("TELA_FP8_RESIDENT");
+    const bool allowed = !(env && (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N'));
+    model.fp8_blocks = allowed && model.profile.precision.weights == Format::bf16 &&
+                       detail::fp16_spill_enabled() && w4a4.adapter_overlay.empty() &&
+                       detail::all_block_gemms_fp8(l, h3_lin);
+    if (model.fp8_blocks)
+      log("dit_fp8", "detected FP8 checkpoint: resident 1-byte storage + on-demand FP16 dequant enabled");
+  }
   const ResidencyPlan plan =
       plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
+  model.fp8_fold.clear();
+  if (model.fp8_blocks) {
+    const auto blk_gemms = h3_lin.block_gemms();
+    model.fp8_fold.resize(blk_gemms.size());
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < blk_gemms.size(); ++i) {
+      if (lora::has_entries(stack, lora::Apply::fold, blk_gemms[i].key)) {
+        model.fp8_fold[i] = lora::read_host(stack, lora::Apply::fold, blk_gemms[i].key);
+        total += model.fp8_fold[i].storage.size();
+      }
+    }
+    if (total > 0)
+      log("dit_fp8", std::format("deferred :fold LoRA: {:.1f} MiB host factors applied during per-block FP8 materialization",
+                                 double(total) / (1024.0 * 1024.0)));
+  }
 
   Heap scratch;
   void* ref_out_stage = nullptr;

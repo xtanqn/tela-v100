@@ -321,6 +321,7 @@ class Ring {
  private:
   const Pieces& pieces_;
   PinnedUploader* uploader_;
+  std::unique_ptr<PinnedUploader> owned_uploader_;
   RingWindow window_;
   std::byte* device_;
   cudaStream_t compute_;

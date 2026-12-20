@@ -108,9 +108,16 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int8", vae::DecodePrecision::int8},
         {"int8:bf16", vae::DecodePrecision::int8_bf16},
         {"int4", vae::DecodePrecision::int4},
+        {"bf16", vae::DecodePrecision::bf16},
+        {"fp16", vae::DecodePrecision::fp16},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
+    if (!options.has_explicit_video_vae_decode) {
+      options.video_vae_decode = (options.vae_decode_precision == vae::DecodePrecision::fp16 ||
+                                  options.vae_decode_precision == vae::DecodePrecision::bf16)
+                                     ? k_vae_fp16_file
+                                     : k_vae_int8_file;
+    }
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {

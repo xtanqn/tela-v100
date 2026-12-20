@@ -11,11 +11,53 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
 namespace tela::attn::chunked {
 namespace {
+
+struct ChunkedAttnProfile {
+  enum Slot { kReblock = 0, kPrep, kRoute, kMha, kSlots };
+  bool enabled = false;
+  cudaEvent_t marks[kSlots + 1]{};
+  std::size_t calls = 0;
+  float ms[kSlots]{};
+
+  ChunkedAttnProfile() {
+    const char* value = std::getenv("TELA_ATTN_PROFILE");
+    enabled = value && *value;
+    if (!enabled) return;
+    for (cudaEvent_t& event : marks) cudaEventCreate(&event);
+  }
+  ~ChunkedAttnProfile() {
+    if (!enabled) return;
+    for (cudaEvent_t event : marks)
+      if (event) cudaEventDestroy(event);
+    std::printf("[attn-phase] reblock=%.2fms prep=%.2fms route_build=%.2fms mha=%.2fms calls=%zu\n",
+                ms[kReblock] / 1000.f, ms[kPrep] / 1000.f, ms[kRoute] / 1000.f, ms[kMha] / 1000.f, calls);
+    std::fflush(stdout);
+  }
+  void begin(int slot, cudaStream_t stream, const SparkCtx& ctx) {
+    if (enabled && ctx.head_offset == 0) cudaEventRecord(marks[slot], stream);
+  }
+  void end(int slot, cudaStream_t stream, const SparkCtx& ctx) {
+    if (!enabled || ctx.head_offset != 0) return;
+    cudaEventRecord(marks[slot + 1], stream);
+    float elapsed = 0.f;
+    cudaEventSynchronize(marks[slot + 1]);
+    cudaEventElapsedTime(&elapsed, marks[slot], marks[slot + 1]);
+    ms[slot] += elapsed;
+    if (slot == kMha) ++calls;
+  }
+};
+
+ChunkedAttnProfile& chunked_attn_profile() {
+  static ChunkedAttnProfile profile;
+  return profile;
+}
 
 constexpr int warps = 8, threads = warps * 32;
 constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free 64x128 transpose
@@ -1060,12 +1102,17 @@ void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv
 void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream) {
   const Domain domain{.rows = ctx.order, .samples = ctx.q_samples, .video_tokens = ctx.dims.video_tokens,
                       .heads = ctx.dims.heads};
+  ChunkedAttnProfile& profile = chunked_attn_profile();
+  profile.begin(ChunkedAttnProfile::kReblock, stream, ctx);
   reblock_chunked(ctx.q_samples_bf16, ctx.k_eng, ctx.k_scale_eng, domain, ctx.workspace, ctx.key_perm, stream);
+  profile.end(ChunkedAttnProfile::kReblock, stream, ctx);
 }
 
 void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
   const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
   const dim3 tile_grid(ctx.dims.tiles, ctx.dims.heads);
+  ChunkedAttnProfile& profile = chunked_attn_profile();
+  profile.begin(ChunkedAttnProfile::kPrep, stream, ctx);
   if (ctx.odd_cached) {
     spark_centroid_from_q_kernel<<<tile_grid, head_dim, 0, stream>>>(ctx.dims, ctx.b);
     CUDA_CHECK(cudaGetLastError());
@@ -1095,9 +1142,15 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
   spark_update_lagged_stats_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(
       ctx.b.pool_mean, ctx.dims.tiles, ctx.dims.padded, ctx.v_peak_next, ctx.lagged_k_mean, ctx.lagged_v_peak);
   CUDA_CHECK(cudaGetLastError());
+  profile.end(ChunkedAttnProfile::kPrep, stream, ctx);
 
+  profile.begin(ChunkedAttnProfile::kRoute, stream, ctx);
   spark::route(ctx.dims, ctx.b, stream);
+  profile.end(ChunkedAttnProfile::kRoute, stream, ctx);
+
+  profile.begin(ChunkedAttnProfile::kMha, stream, ctx);
   spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads);
+  profile.end(ChunkedAttnProfile::kMha, stream, ctx);
 }
 
 }

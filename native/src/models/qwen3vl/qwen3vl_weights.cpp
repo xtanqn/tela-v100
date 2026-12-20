@@ -447,6 +447,48 @@ LayerW4A8 walk_layer_w4a8(Placer& at, int slot, const std::string& p, const Conf
   return l;
 }
 
+LayerConvrot walk_layer_convrot(Placer& at, int slot, const std::string& p, const Config& cfg) {
+  const int q = cfg.q_dim(), kv = cfg.kv_dim(), hidden = cfg.hidden, ffn = cfg.ffn;
+  LayerConvrot l;
+  const std::string a = p + "self_attn.", m = p + "mlp.";
+  const auto codes_bytes = [](int rows, int cols) { return std::size_t(rows) * std::size_t(cols / 2); };
+  const auto scale_bytes = [](int rows) { return std::size_t(rows) * sizeof(float); };
+  // q/k/v packed rows appended contiguously form the fused [qkv_rows, hidden/2]
+  // matrix; the same applies to gate/up and their per-row scales.
+  l.qkv = {.rows = cfg.qkv_rows(), .cols = hidden};
+  l.qkv.codes = reinterpret_cast<const std::uint8_t*>(
+      at(slot, a + "q_proj.weight", codes_bytes(q, hidden), Dtype::i8, {q, hidden / 2}));
+  at.append(slot, a + "k_proj.weight", codes_bytes(kv, hidden), Dtype::i8, {kv, hidden / 2});
+  at.append(slot, a + "v_proj.weight", codes_bytes(kv, hidden), Dtype::i8, {kv, hidden / 2});
+  l.qkv.scale = reinterpret_cast<const float*>(
+      at(slot, a + "q_proj.weight_scale", scale_bytes(q), Dtype::f32, {q}));
+  at.append(slot, a + "k_proj.weight_scale", scale_bytes(kv), Dtype::f32, {kv});
+  at.append(slot, a + "v_proj.weight_scale", scale_bytes(kv), Dtype::f32, {kv});
+
+  l.o = {.rows = hidden, .cols = q};
+  l.o.codes = reinterpret_cast<const std::uint8_t*>(
+      at(slot, a + "o_proj.weight", codes_bytes(hidden, q), Dtype::i8, {hidden, q / 2}));
+  l.o.scale = reinterpret_cast<const float*>(
+      at(slot, a + "o_proj.weight_scale", scale_bytes(hidden), Dtype::f32, {hidden}));
+
+  l.gate_up = {.rows = 2 * ffn, .cols = hidden};
+  l.gate_up.codes = reinterpret_cast<const std::uint8_t*>(
+      at(slot, m + "gate_proj.weight", codes_bytes(ffn, hidden), Dtype::i8, {ffn, hidden / 2}));
+  at.append(slot, m + "up_proj.weight", codes_bytes(ffn, hidden), Dtype::i8, {ffn, hidden / 2});
+  l.gate_up.scale = reinterpret_cast<const float*>(
+      at(slot, m + "gate_proj.weight_scale", scale_bytes(ffn), Dtype::f32, {ffn}));
+  at.append(slot, m + "up_proj.weight_scale", scale_bytes(ffn), Dtype::f32, {ffn});
+
+  l.down = {.rows = hidden, .cols = ffn};
+  l.down.codes = reinterpret_cast<const std::uint8_t*>(
+      at(slot, m + "down_proj.weight", codes_bytes(hidden, ffn), Dtype::i8, {hidden, ffn / 2}));
+  l.down.scale = reinterpret_cast<const float*>(
+      at(slot, m + "down_proj.weight_scale", scale_bytes(hidden), Dtype::f32, {hidden}));
+
+  walk_lm_norms(at, slot, p, cfg, l);
+  return l;
+}
+
 LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, const Config& cfg, int hadamard,
                             bool scales_packed, bool has_pre_scale = false,
                             std::vector<Nvfp4ScaleJob>* scale_jobs = nullptr) {
@@ -1772,6 +1814,21 @@ bool is_w4a8_checkpoint(const Safetensors& checkpoint) {
          checkpoint.has(lm + "layers.0.self_attn.qkv_proj.w_scale");
 }
 
+bool is_convrot_checkpoint(const Safetensors& checkpoint) {
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string lm(lm_root_of(*prefix));
+  const std::string wk = lm + "layers.0.self_attn.q_proj.weight";
+  const std::string cq = lm + "layers.0.self_attn.q_proj.comfy_quant";
+  if (!checkpoint.has(wk) || !checkpoint.has(cq)) return false;
+  const TensorView& w = checkpoint.at(wk);
+  if (w.dtype != Dtype::i8 || w.shape.size() != 2) return false;
+  const TensorView& q = checkpoint.at(cq);
+  const char* p = reinterpret_cast<const char*>(q.data);
+  const auto j = nlohmann::json::parse(p, p + q.bytes, nullptr, false);
+  return j.is_object() && j.value("format", std::string()) == "convrot_w4a4";
+}
+
 bool is_nvfp4_checkpoint(const Safetensors& checkpoint) {
   return is_native_nvfp4_checkpoint(checkpoint) || detail::is_comfy_nvfp4_checkpoint(checkpoint);
 }
@@ -1787,6 +1844,7 @@ std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg, int w
                              bool w4a8_has_smooth, bool nvfp4_has_pre_scale) {
   Placer sizing({nullptr});
   if (precision == WeightPrecision::bf16) walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg);
+  else if (precision == WeightPrecision::convrot) walk_layer_convrot(sizing, 0, "", cfg);
   else if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "", cfg);
   else if (precision == WeightPrecision::w4a8)
     walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth);
@@ -1819,6 +1877,11 @@ LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard, bool scales_packe
                           const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
   return walk_layer_nvfp4(view, 0, "", cfg, hadamard, scales_packed, has_pre_scale);
+}
+
+LayerConvrot layer_convrot_at(const std::byte* slot, const Config& cfg) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_convrot(view, 0, "", cfg);
 }
 
 Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg) {
@@ -1861,6 +1924,22 @@ Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_visio
   log("text_bf16", std::format("host={} gb={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
                                alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
                                double(alloc.host.pieces.slot_bytes) / 1048576.0, alloc.host.pieces.copies.size(), sec));
+  return std::move(alloc.host);
+}
+
+Host load_convrot(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
+                  std::size_t peer_host_need_bytes) {
+  const auto t0 = std::chrono::steady_clock::now();
+  AllocatedHost alloc = load_host_layers(
+      checkpoint, cfg, WeightPrecision::convrot, pick_vision_pieces(cfg, load_vision, false), "text_convrot_load",
+      allow_pin, [&](Placer& p, int slot) { walk_layer_convrot(p, slot, "", cfg); },
+      [&](Placer& p, int slot, const std::string& pref, bool) { walk_layer_convrot(p, slot, pref, cfg); }, [] {},
+      false, peer_host_need_bytes);
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  log("text_convrot", std::format("host={} gb={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
+                                  alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
+                                  double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                  alloc.host.pieces.copies.size(), sec));
   return std::move(alloc.host);
 }
 

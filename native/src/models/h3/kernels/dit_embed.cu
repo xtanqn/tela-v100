@@ -333,6 +333,99 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <int BM, int BN, class LoadA>
+__device__ void multiply_tile_f32(LoadA a, const float* w, int row0, int col0, int k,
+                                  float (&acc)[BM / 16][BN / 16]) {
+  __shared__ float a_tile[k_step_k][BM + 4];
+  __shared__ float w_tile[k_step_k][BN];
+  const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+  for (int k0 = 0; k0 < k; k0 += k_step_k) {
+    for (int e = threadIdx.x; e < BM * k_step_k; e += k_block)
+      a_tile[e % k_step_k][e / k_step_k] = a(row0 + e / k_step_k, k0 + e % k_step_k);
+    for (int e = threadIdx.x; e < BN * k_step_k; e += k_block)
+      w_tile[e % k_step_k][e / k_step_k] = w[std::size_t(col0 + e / k_step_k) * k + k0 + e % k_step_k];
+    __syncthreads();
+    for (int kk = 0; kk < k_step_k; ++kk) {
+      float left[BM / 16], right[BN / 16];
+      for (int i = 0; i < BM / 16; ++i) left[i] = a_tile[kk][ty + 16 * i];
+      for (int j = 0; j < BN / 16; ++j) right[j] = w_tile[kk][tx + 16 * j];
+      for (int i = 0; i < BM / 16; ++i)
+        for (int j = 0; j < BN / 16; ++j) acc[i][j] = fmaf(left[i], right[j], acc[i][j]);
+    }
+    __syncthreads();
+  }
+}
+
+struct ModulatedRowsF32 {
+  const __nv_bfloat16* x;
+  const float* norm_weight;
+  const float* shift;
+  const float* scale;
+  const float* rstd;
+  const int* s_row_t;
+  int m, row0;
+  __device__ float operator()(int row, int column) const {
+    if (row >= m) return 0.f;
+    const std::size_t off = s_row_t ? std::size_t(s_row_t[row - row0]) * (2 * hidden) : 0;
+    const float normed = __fmul_rn(__fmul_rn(__bfloat162float(x[std::size_t(row) * hidden + column]),
+                                              rstd[row - row0]),
+                                   norm_weight[column]);
+    return __fadd_rn(__fmul_rn(normed, __fadd_rn(1.f, scale[off + column])), shift[off + column]);
+  }
+};
+
+template <int OutDim>
+__global__ void __launch_bounds__(k_block)
+    head_kernel_f32(const __nv_bfloat16* x, int m, const float* norm_weight, float eps, const float* shift,
+                    const float* scale, const float* w, const float* bias, const std::int32_t* row_t, float* y) {
+  __shared__ float rstd[k_head_rows];
+  __shared__ int s_row_t[k_head_rows];
+  const int row0 = blockIdx.x * k_head_rows;
+
+  if (row_t) {
+    for (int r = threadIdx.x; r < k_head_rows; r += k_block)
+      s_row_t[r] = (row0 + r < m) ? int(row_t[row0 + r]) : 0;
+  }
+  for (int r = threadIdx.x / 32; r < k_head_rows; r += k_block / 32) {
+    float sum = 0.f;
+    if (row0 + r < m)
+      for (int c = threadIdx.x % 32; c < hidden; c += 32) {
+        const float v = __bfloat162float(x[std::size_t(row0 + r) * hidden + c]);
+        sum = fmaf(v, v, sum);
+      }
+    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    if (threadIdx.x % 32 == 0) rstd[r] = rsqrtf(sum / hidden + eps);
+  }
+  __syncthreads();
+  float acc[k_head_rows / 16][OutDim / 16] = {};
+  multiply_tile_f32<k_head_rows, OutDim>(
+      ModulatedRowsF32{x, norm_weight, shift, scale, rstd, row_t ? s_row_t : nullptr, m, row0}, w, row0, 0,
+      hidden, acc);
+  for (int i = 0; i < k_head_rows / 16; ++i) {
+    const int row = row0 + threadIdx.x / 16 + 16 * i;
+    if (row >= m) continue;
+    for (int j = 0; j < OutDim / 16; ++j) {
+      const int col = threadIdx.x % 16 + 16 * j;
+      y[std::size_t(row) * OutDim + col] = acc[i][j] + bias[col];
+    }
+  }
+}
+
+void run_head_f32(const __nv_bfloat16* x, int n, const float* norm_weight, float eps, const float* shift,
+                  const float* scale, const float* w, const float* bias, int outputs, float* y,
+                  cudaStream_t stream, const std::int32_t* row_t) {
+  require(n > 0 && (outputs == video_in || outputs == audio_in),
+          "run_head_f32 writes " + std::to_string(video_in) + " or " + std::to_string(audio_in) +
+              " outputs per row");
+  if (outputs == video_in)
+    head_kernel_f32<video_in><<<blocks_for(n, k_head_rows), k_block, 0, stream>>>(
+        x, n, norm_weight, eps, shift, scale, w, bias, row_t, y);
+  else
+    head_kernel_f32<audio_in><<<blocks_for(n, k_head_rows), k_block, 0, stream>>>(
+        x, n, norm_weight, eps, shift, scale, w, bias, row_t, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out, cudaStream_t stream,
              const float* mask) {
   require(t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0, "denoise needs a positive latent with even height and width");

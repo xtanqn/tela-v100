@@ -139,6 +139,12 @@ endif()
 
 file(GLOB_RECURSE _tela_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
 list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
+list(FILTER _tela_kernel_sources EXCLUDE REGEX "(attn|conv|linear)/compat(\\.(cpp|cu)$|/)")
+list(FILTER _tela_kernel_sources EXCLUDE REGEX "src/models/h3/pipeline/volta\\.cpp$")
+list(FILTER _tela_kernel_sources EXCLUDE REGEX "src/kernels/norm/f32\\.cu$")
+if(TELA_SM70)
+  list(APPEND _tela_kernel_sources src/kernels/norm/f32.cu src/kernels/linear/compat/a16.cu)
+endif()
 set(_tela_kernel_120a_sources ${_tela_kernel_sources})
 list(FILTER _tela_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
@@ -176,6 +182,86 @@ endif()
 file(GLOB tela_spark_sources CONFIGURE_DEPENDS src/kernels/attn/spark/*.cu)
 list(FILTER tela_spark_sources EXCLUDE REGEX "reblock(_project)?\\.cu$")
 set_source_files_properties(${tela_spark_sources} PROPERTIES COMPILE_OPTIONS --use_fast_math)
+
+# Sol-Attn sparse attention: built for sm_70 only, with its own CUTLASS.
+#
+# The kernels use cutlass::half_t with the SM70 m8n8k4 MMA atom, so they must not
+# go through volta-forever's sm_75 translation. They also need Sol-Attn's own
+# CUTLASS tree: its headers are incompatible with third_party/cutlass, so the two
+# cannot share an include path.
+option(TELA_SM70 "Build native Volta SM70 compat kernels" OFF)
+option(TELA_SOLATTN "Build the Sol-Attn sm_70 sparse attention path" OFF)
+if(TELA_SOLATTN)
+  set(_solattn_root ${PROJECT_SOURCE_DIR}/third_party/solattn)
+  add_library(tela_solattn STATIC
+    ${_solattn_root}/solattn_route.cu
+    ${_solattn_root}/solattn_sparse.cu
+    ${_solattn_root}/src/flash_fwd_sparse_hdim128_sm70.cu)
+  # sm_70 regardless of CMAKE_CUDA_ARCHITECTURES: the whole point is to run
+  # native on Volta without the translation layer.
+  set_target_properties(tela_solattn PROPERTIES CUDA_ARCHITECTURES 70 CUDA_SEPARABLE_COMPILATION OFF)
+  target_include_directories(tela_solattn PRIVATE ${_solattn_root} ${_solattn_root}/src)
+  target_include_directories(tela_solattn SYSTEM PRIVATE ${_solattn_root}/cutlass/include)
+  target_compile_definitions(tela_solattn PRIVATE FLASHATTENTION_DISABLE_DROPOUT NDEBUG)
+  target_compile_options(tela_solattn PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+  target_link_libraries(tela_solattn PUBLIC CUDA::cudart)
+  target_sources(tela_kernels PRIVATE $<TARGET_OBJECTS:tela_solattn>)
+  target_compile_definitions(tela_kernels PRIVATE TELA_HAVE_SOLATTN=1)
+  target_include_directories(tela_kernels PRIVATE ${_solattn_root})
+endif()
+
+# Standalone FA2 forward kernel for V100, used only by the experimental VAE
+# sm_70 attention backend. It is compiled to sm_70 regardless of the main
+# CUDA_ARCHITECTURES so it never needs volta-forever translation.
+option(TELA_VAE_FA2SM70 "Build the standalone FA2 sm_70 VAE attention backend" OFF)
+if(TELA_VAE_FA2SM70)
+  set(_fa2sm70_root ${PROJECT_SOURCE_DIR}/third_party/flashattn_sm70)
+  add_library(tela_vae_fa2sm70 STATIC ${_fa2sm70_root}/flash_attn_sm70.cu)
+  set_target_properties(tela_vae_fa2sm70 PROPERTIES CUDA_ARCHITECTURES 70 CUDA_SEPARABLE_COMPILATION OFF)
+  target_include_directories(tela_vae_fa2sm70 PUBLIC ${_fa2sm70_root})
+  target_include_directories(tela_vae_fa2sm70 PRIVATE ${_fa2sm70_root}/src)
+  target_include_directories(tela_vae_fa2sm70 SYSTEM PRIVATE ${_fa2sm70_root}/cutlass/include)
+  target_compile_definitions(tela_vae_fa2sm70 PRIVATE
+    FLASHATTENTION_DISABLE_DROPOUT FLASHATTENTION_DISABLE_LOCAL
+    FLASHATTENTION_DISABLE_ALIBI FLASHATTENTION_DISABLE_SOFTCAP NDEBUG)
+  target_compile_options(tela_vae_fa2sm70 PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler;/std:c++20>")
+  target_link_libraries(tela_vae_fa2sm70 PUBLIC CUDA::cudart)
+  if(TELA_TESTS)
+    add_executable(fa2_wrapper_check ${PROJECT_SOURCE_DIR}/../../../scratch/fa2_wrapper_check.cu)
+    set_target_properties(fa2_wrapper_check PROPERTIES CUDA_ARCHITECTURES 70 CUDA_SEPARABLE_COMPILATION OFF)
+    target_link_libraries(fa2_wrapper_check PRIVATE tela_vae_fa2sm70 CUDA::cudart)
+    add_executable(fa2_prepare_check
+      ${PROJECT_SOURCE_DIR}/../../../scratch/fa2_prepare_check.cu
+      ${PROJECT_SOURCE_DIR}/src/models/h3/kernels/video_vae_patch.cu)
+    set_target_properties(fa2_prepare_check PROPERTIES CUDA_ARCHITECTURES 75 CUDA_SEPARABLE_COMPILATION OFF)
+    target_include_directories(fa2_prepare_check PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(fa2_prepare_check PRIVATE CUDA::cudart)
+    add_executable(sol_embed_check
+      ${PROJECT_SOURCE_DIR}/../../../scratch/sol_embed_check.cu
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol_kernels.cu)
+    set_target_properties(sol_embed_check PROPERTIES CUDA_ARCHITECTURES 75 CUDA_SEPARABLE_COMPILATION OFF)
+    target_include_directories(sol_embed_check PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(sol_embed_check PRIVATE tela_core CUDA::cudart)
+    add_executable(sol_gather_check
+      ${PROJECT_SOURCE_DIR}/../../../scratch/sol_gather_check.cu
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol_kernels.cu)
+    set_target_properties(sol_gather_check PROPERTIES CUDA_ARCHITECTURES 75 CUDA_SEPARABLE_COMPILATION OFF)
+    target_include_directories(sol_gather_check PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(sol_gather_check PRIVATE tela_core CUDA::cudart)
+    add_executable(sol_global_check
+      ${PROJECT_SOURCE_DIR}/../../../scratch/sol_global_check.cu
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/h3/video_vae_sol_kernels.cu)
+    set_target_properties(sol_global_check PROPERTIES CUDA_ARCHITECTURES 75 CUDA_SEPARABLE_COMPILATION OFF)
+    target_include_directories(sol_global_check PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(sol_global_check PRIVATE tela_core CUDA::cudart)
+  endif()
+endif()
 
 tela_library(tela_gpu src/gpu/*.cpp)
 target_link_libraries(tela_gpu PUBLIC tela_kernels)
@@ -257,6 +343,8 @@ tela_apply_warnings(tela_h3_dit)
 
 add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
+  src/models/h3/video_vae_sol.cpp
+  src/models/h3/video_vae_sol_kernels.cu
   src/models/h3/video_vae_encode.cpp
   src/models/h3/image_vae.cpp
   src/models/h3/kernels/video_vae_attn.cu
@@ -266,6 +354,10 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/kernels/image_vae_kernels.cu
 )
 target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
+if(TELA_VAE_FA2SM70)
+  target_link_libraries(tela_h3_video_vae PRIVATE tela_vae_fa2sm70)
+  target_compile_definitions(tela_h3_video_vae PRIVATE TELA_HAVE_VAE_FA2SM70=1)
+endif()
 tela_apply_warnings(tela_h3_video_vae)
 
 add_library(tela_h3_audio_vae STATIC
@@ -421,6 +513,7 @@ add_library(tela_w4a4 SHARED
   src/kernels/linear/w4a8_gemm.cu
   src/kernels/linear/blas.cpp
   src/kernels/linear/blas_sm75.cu
+  src/kernels/linear/f16_path.cu
   src/kernels/linear/w4a4_c.cu
 )
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)

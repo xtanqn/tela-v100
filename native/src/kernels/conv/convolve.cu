@@ -9,6 +9,7 @@
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -73,9 +74,32 @@ struct Tile {
       cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
 
   static constexpr bool legacy_sm75 = LegacySm75;
+  static constexpr bool sm70 = false;
   static constexpr int threads = Kernel::kThreadCount;
   static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
+};
+
+// Native Volta (sm_70) tile: CUTLASS Volta TensorOp conv3d, float accumulate, its own epilogue.
+template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n>
+struct TileSm70 {
+  static_assert(format == Format::fp16, "sm70 convolve only supports fp16");
+  static_assert(warp_m % 32 == 0 && warp_n % 32 == 0, "Volta warp tile must be a multiple of 32x32");
+  using Element = cutlass::half_t;
+  using Accumulator = float;
+  using Layout = cutlass::layout::TensorNDHWC;
+  using Output = cutlass::epilogue::thread::LinearCombination<cutlass::half_t, 8, Accumulator, float>;
+  using Kernel = typename cutlass::conv::kernel::DefaultConv3dFprop<
+      Element, Layout, Element, Layout, cutlass::half_t, Layout, Accumulator, cutlass::arch::OpClassTensorOp,
+      cutlass::arch::Sm70, cutlass::gemm::GemmShape<block_m, block_n, block_k>,
+      cutlass::gemm::GemmShape<warp_m, warp_n, block_k>, cutlass::gemm::GemmShape<8, 8, 4>, Output,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 2, cutlass::arch::OpMultiplyAdd,
+      cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
+  static constexpr bool legacy_sm75 = false;
+  static constexpr bool sm70 = true;
+  static constexpr int threads = Kernel::kThreadCount;
+  static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
+  static_assert(Kernel::WarpCount::kK == 1, "sm70 conv assumes one K warp partition");
 };
 
 // Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
@@ -203,6 +227,26 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
     (void)epilogue;
   }}
 
+// sm_70 path: run CUTLASS's standard ImplicitGemmConvolution (Volta tensor-op + its epilogue),
+// then add bias / residual with a small elementwise kernel (the custom epilogue above assumes the
+// sm_75/sm_80 accumulator fragment layout, which is different on Volta).
+template <class Tile>
+__global__ void __launch_bounds__(Tile::threads) convolve_kernel_sm70(typename Tile::Kernel::Params params) {
+  extern __shared__ __align__(128) char shared_memory[];
+  auto& shared = *reinterpret_cast<typename Tile::Kernel::SharedStorage*>(shared_memory);
+  typename Tile::Kernel kernel;
+  kernel(params, shared);
+}
+
+__global__ void convolve_add_bias_kernel(__half* y, const float* bias, int rows, int k) {
+  const std::size_t n = std::size_t(rows) * std::size_t(k);
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += std::size_t(gridDim.x) * blockDim.x) {
+    const int col = int(i % std::size_t(k));
+    y[i] = __float2half_rn(__half2float(y[i]) + bias[col]);
+  }
+}
+
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
             cudaStream_t stream) {
@@ -229,13 +273,32 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   const typename Tile::Layout layout_x = Tile::Layout::packed(cutlass::Tensor5DCoord(in.n, in.d, in.h, in.w, in.c));
   const typename Tile::Layout layout_w = Tile::Layout::packed(cutlass::Tensor5DCoord(w.k, w.t, w.r, w.s, in.c));
   const typename Tile::Layout layout_y = Tile::Layout::packed(cutlass::Tensor5DCoord(in.n, z, p, q, w.k));
+  const bool sm70_residual = Tile::sm70 && residual != nullptr;
   typename Kernel::Arguments arguments(
       problem, {const_cast<Element*>(static_cast<const Element*>(x.codes)), layout_x},
       {const_cast<Element*>(static_cast<const Element*>(w.codes)), layout_w},
-      {reinterpret_cast<cutlass::half_t*>(y), layout_y}, {reinterpret_cast<cutlass::half_t*>(y), layout_y},
-      typename Kernel::EpilogueOutputOp::Params(1.f, 0.f));
+      {reinterpret_cast<cutlass::half_t*>(sm70_residual ? const_cast<__half*>(residual) : y), layout_y},
+      {reinterpret_cast<cutlass::half_t*>(y), layout_y},
+      typename Kernel::EpilogueOutputOp::Params(1.f, sm70_residual ? 1.f : 0.f));
   const typename Kernel::Params params(arguments);
 
+  if constexpr (Tile::sm70) {
+    constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
+    typename Kernel::ThreadblockSwizzle swizzle;
+    if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel_sm70<Tile>>(smem);
+    convolve_kernel_sm70<Tile>
+        <<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params);
+    CUDA_CHECK(cudaGetLastError());
+    if (w.bias) {
+      const int rows = in.n * z * p * q;
+      const std::size_t total = std::size_t(rows) * std::size_t(w.k);
+      constexpr unsigned threads = 256;
+      const unsigned blocks = unsigned(std::min<std::size_t>((total + threads - 1) / threads, 8192));
+      convolve_add_bias_kernel<<<blocks, threads, 0, stream>>>(y, w.bias, rows, w.k);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    return;
+  } else {
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, z * p * q, p * q, in.n * z * p * q, w.k};
   constexpr int main_smem = int(sizeof(typename Kernel::SharedStorage));
   constexpr int epi_smem = int(Kernel::Mma::WarpCount::kCount) * 16 * (Kernel::WarpShape::kN + 4) * int(sizeof(float));
@@ -245,6 +308,7 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   convolve_kernel<format, Tile>
       <<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   CUDA_CHECK(cudaGetLastError());
+  }
 }
 
 template <Format format, bool Fp16Acc = false>
@@ -257,6 +321,18 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   const int k = w.k, c = in.c;
   const bool wide = kernels::device_sm_count() >= 100;
   const bool legacy_sm75 = kernels::device_cc() < 80;
+  if (kernels::device_cc() < 75) {
+    if constexpr (format == Format::fp16) {
+      if (m <= 1024)
+        launch<format, TileSm70<format, Fp16Acc, 64, 64, 32, 32, 32>>(x, w, stride_t, stride_hw, residual, y, stream);
+      else
+        launch<format, TileSm70<format, Fp16Acc, 128, 128, 32, 32, 32>>(x, w, stride_t, stride_hw, residual, y, stream);
+      return;
+    } else {
+      TELA_CHECK(false, "convolve: int8 convolution is not supported on sm_70; use fp16 video-VAE encode");
+      return;
+    }
+  }
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
     if (legacy_sm75) {
       launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, 2, true>>(

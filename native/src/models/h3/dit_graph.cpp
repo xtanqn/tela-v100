@@ -25,6 +25,8 @@ std::uint64_t hash_weights(const Model& model) {
   mix(static_cast<std::uint64_t>(model.heap.mapped()));
   mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
   mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
+  mix(model.fp8_blocks ? 1ull : 0ull);
+  mix_ptr(model.buffers.fp8_dequant);
   mix(model.weights.branch_generation);
   mix_ptr(model.weights.io.video_patch);
   mix_ptr(model.weights.io.audio_patch);
@@ -36,6 +38,10 @@ std::uint64_t hash_weights(const Model& model) {
   mix_ptr(model.weights.head.audio_w);
   mix_ptr(model.weights.head.video_b);
   mix_ptr(model.weights.head.audio_b);
+  mix_ptr(model.weights.head_norm_f32);
+  mix_ptr(model.weights.head_adaln_f32);
+  mix_ptr(model.weights.head_video_w_f32);
+  mix_ptr(model.weights.head_audio_w_f32);
 
   for (const Block& blk : model.weights.blocks) {
     mix_ptr(blk.qkv.codes);

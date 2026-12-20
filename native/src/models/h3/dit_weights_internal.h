@@ -128,6 +128,8 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count, std::string_view lora_key = {});
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
+bool fp16_spill_enabled();
+bool all_block_gemms_fp8(const Load& l, const H3Linears& h3_lin);
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
 const __nv_bfloat16* load_bf16_weight(const Load& l, const lora::Linear& linear);
 const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, std::int64_t count,

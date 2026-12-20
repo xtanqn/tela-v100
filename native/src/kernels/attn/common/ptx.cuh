@@ -72,7 +72,7 @@ __device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4
   asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(b0));
@@ -85,6 +85,8 @@ __device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4
   asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[2]), "+r"(d[3])
       : "r"(a[3]), "r"(b1));
+#else
+  tela::kernels::mma_m16n8k32_s8_emul<false>(d, a, b0, b1);
 #endif
 }
 
@@ -94,7 +96,7 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
   asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(b0));
@@ -107,6 +109,8 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
   asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[2]), "+r"(d[3])
       : "r"(a[3]), "r"(b1));
+#else
+  tela::kernels::mma_m16n8k32_s8_emul<false>(d, a, b0, b1);
 #endif
 }
 
@@ -161,8 +165,14 @@ __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, floa
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qb) : "f"(b));
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qc) : "f"(c));
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qd) : "f"(d));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, 0;" : "=r"(hi) : "r"(qd), "r"(qc));
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, %3;" : "=r"(packed) : "r"(qb), "r"(qa), "r"(hi));
+#else
+  auto sat = [](uint32_t v) { const int i = int(v); return uint32_t(i < 0 ? 0 : (i > 255 ? 255 : i)); };
+  hi = (sat(qd) << 8) | sat(qc);
+  packed = (hi << 16) | (sat(qb) << 8) | sat(qa);
+#endif
   return packed;
 }
 

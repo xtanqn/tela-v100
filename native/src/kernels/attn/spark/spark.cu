@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace tela::attn {
@@ -14,6 +16,50 @@ namespace {
 
 using spark::Buffers;
 using spark::Dims;
+
+struct AttnPhaseProfile {
+  enum Slot { kPrep = 0, kRoute, kMha, kOut, kSlots };
+  bool enabled = false;
+  cudaEvent_t marks[kSlots + 1]{};
+  std::size_t calls = 0;
+  float ms[kSlots]{};
+
+  AttnPhaseProfile() {
+    const char* value = std::getenv("TELA_ATTN_PROFILE");
+    enabled = value && *value;
+    if (!enabled) return;
+    for (cudaEvent_t& event : marks) cudaEventCreate(&event);
+  }
+  ~AttnPhaseProfile() {
+    if (!enabled) return;
+    for (cudaEvent_t event : marks)
+      if (event) cudaEventDestroy(event);
+    std::printf("[attn-phase] prep=%.2fms route_build=%.2fms mha=%.2fms out=%.2fms calls=%zu\n", ms[kPrep] / 1000.f,
+                ms[kRoute] / 1000.f, ms[kMha] / 1000.f, ms[kOut] / 1000.f, calls);
+    std::fflush(stdout);
+  }
+  void begin(cudaStream_t stream) {
+    if (enabled) cudaEventRecord(marks[0], stream);
+  }
+  void mark(int slot, cudaStream_t stream) {
+    if (enabled) cudaEventRecord(marks[slot + 1], stream);
+  }
+  void finish(cudaStream_t stream) {
+    if (!enabled) return;
+    cudaEventSynchronize(marks[kSlots]);
+    for (int i = 0; i < kSlots; ++i) {
+      float elapsed = 0.f;
+      cudaEventElapsedTime(&elapsed, marks[i], marks[i + 1]);
+      ms[i] += elapsed;
+    }
+    ++calls;
+  }
+};
+
+AttnPhaseProfile& attn_phase_profile() {
+  static AttnPhaseProfile profile;
+  return profile;
+}
 
 Dims dims_of(int rows, int heads) {
   Dims dims;
@@ -101,8 +147,12 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
                        Path path, cudaStream_t stream) {
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
+  AttnPhaseProfile& profile = attn_phase_profile();
+  profile.begin(stream);
   if (path == Path::mma_fp4) {
     run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
+    profile.mark(AttnPhaseProfile::kOut, stream);
+    profile.finish(stream);
     return;
   }
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
@@ -114,8 +164,13 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
     quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
+  profile.mark(AttnPhaseProfile::kPrep, stream);
   route(dims, b, stream);
+  profile.mark(AttnPhaseProfile::kRoute, stream);
   run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
+  profile.mark(AttnPhaseProfile::kMha, stream);
+  profile.mark(AttnPhaseProfile::kOut, stream);
+  profile.finish(stream);
 }
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,

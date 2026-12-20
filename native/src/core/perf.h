@@ -102,7 +102,38 @@ struct RefCacheStats {
   int ref_pct = 0;
 };
 
+// GPU phase accumulators for the DiT block internals (linear vs attention).
+// Each phase records a CUDA event pair on the compute stream; the totals are
+// summed after the final sync. Events are cheap (~us) at 4 pairs per block.
+struct CUstream;  // forward decl: cudaStream_t is a struct CUstream_st*
+
+// GPU phase accumulators for the DiT block internals (linear vs attention).
+// Each phase records a CUDA event pair on the compute stream; totals are
+// summed after the final sync. Events are cheap (~us) at 4 pairs per block.
+struct Phases {
+  struct Pair {
+    void* start = nullptr;  // cudaEvent_t
+    void* end = nullptr;
+    bool valid = false;
+  };
+  std::vector<Pair> linear;
+  std::vector<Pair> attention;
+  std::vector<void*> linear_pool_;     // pre-created cudaEvent_t slots (reused)
+  std::vector<void*> attention_pool_;
+  double linear_ms = -1.0;
+  double attention_ms = -1.0;
+
+  void begin_linear(CUstream* s);
+  void end_linear(CUstream* s);
+  void begin_attention(CUstream* s);
+  void end_attention(CUstream* s);
+  // Sums all recorded pairs; call once after the last stream sync.
+  void finalize();
+  void reset() noexcept;
+};
+
 struct State {
+  Phases phases;
   Fusion qkv_chunk;
   Fusion quant_norm;
   Fusion attn_gate;

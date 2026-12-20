@@ -93,9 +93,12 @@ struct Encoder {
     }
     const bool load_vis = opts.load_vision && cfg.has_vision();
     const bool ckpt_is_w4a8 = is_w4a8_checkpoint(*file);
+    const bool ckpt_is_convrot = is_convrot_checkpoint(*file);
     const bool ckpt_is_nvfp4 = is_nvfp4_checkpoint(*file);
     const bool ckpt_is_bf16 = is_bf16_checkpoint(*file);
-    if (is_nvfp4_precision(opts.precision)) {
+    if (ckpt_is_convrot) {
+      host = load_convrot(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
+    } else if (is_nvfp4_precision(opts.precision)) {
       if (!emulate) {
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
@@ -477,6 +480,45 @@ void run_lm_layer_bf16(nn::Ctx& c, int index, const Config& cfg, const LayerT& w
       });
 }
 
+struct ConvrotPrepared {
+  __half* w16 = nullptr;
+  int rows = 0, cols = 0;
+};
+
+ConvrotPrepared convrot_prepare(nn::Ctx& c, const ConvrotWeight& w) {
+  ConvrotPrepared p{.rows = w.rows, .cols = w.cols};
+  if (w.rows <= 0 || w.cols <= 0) return p;
+  auto t = c.alloc<__half>(w.rows, w.cols);
+  p.w16 = t.data;
+  if (!c.is_measuring() && w.codes != nullptr && w.scale != nullptr)
+    convrot_dequant_i4_to_f16(reinterpret_cast<const std::int8_t*>(w.codes), w.scale, w.rows, w.cols, p.w16, c.stream);
+  return p;
+}
+
+void convrot_proj(nn::Ctx& c, const __nv_bfloat16* x, int rows, const ConvrotPrepared& w, __nv_bfloat16* y) {
+  if (rows <= 0 || w.rows <= 0 || w.cols <= 0) return;
+  auto x16 = c.alloc<__half>(rows, w.cols);
+  auto ws = c.alloc_ws(k_cublas_workspace);
+  if (c.is_measuring()) return;
+  convrot_rotate_bf16_to_f16(x, rows, w.cols, x16.data, c.stream);
+  linear::DenseGemm g{};
+  g.w = w.w16;
+  g.x = x16.data;
+  g.y = y;
+  g.m = rows;
+  g.n = w.rows;
+  g.k = w.cols;
+  g.ab_type = CUDA_R_16F;
+  g.cd_type = CUDA_R_16F;
+  g.compute = CUBLAS_COMPUTE_32F;
+  g.min_align = 16;
+  g.workspace = ws.data;
+  g.workspace_bytes = ws.bytes;
+  g.trans_w = true;
+  nn::dense_gemm(c, g);
+  norm::f16_to_bf16_inplace(y, std::size_t(rows) * std::size_t(w.rows), c.stream);
+}
+
 linear::Weight ensure_nvfp4_scales(nn::Ctx& c, const linear::Weight& src, bool scales_packed) {
   if (scales_packed) return src;
   linear::Weight out = src;
@@ -832,6 +874,9 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
   if (precision == WeightPrecision::bf16) {
     forward_lm_layer_bf16(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
                           mlp_chunk_rows, false);
+  } else if (precision == WeightPrecision::convrot) {
+    forward_lm_layer_convrot(c, 0, cfg, dummy_lm_layer<LayerConvrot>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
+                             mlp_chunk_rows, false);
   } else if (is_nvfp4_precision(precision)) {
     LayerNvfp4 w = dummy_lm_layer<LayerNvfp4>(cfg);
     w.scales_packed = nvfp4_scales_packed;
@@ -1132,6 +1177,9 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     if (prec == WeightPrecision::bf16) {
       forward_lm_layer_bf16(ctx, layer, cfg, layer_bf16_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
                             plan.mlp_chunk_rows, plan.is_single_kv_slot);
+    } else if (prec == WeightPrecision::convrot) {
+      forward_lm_layer_convrot(ctx, layer, cfg, layer_convrot_at(slot, cfg), rows, h_ptr, kv_ptr, cap,
+                               plan.attn_chunk, plan.mlp_chunk_rows, plan.is_single_kv_slot);
     } else if (is_nvfp4_precision(prec)) {
       forward_lm_layer_nvfp4(
           ctx, layer, cfg,
@@ -1511,6 +1559,69 @@ void forward_lm_layer_bf16(nn::Ctx& c, int index, const Config& cfg, const Layer
                            bool is_single_kv_slot) {
   run_lm_layer_bf16(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
                     [](const linear::Weight& lw) { return lw; });
+}
+
+void forward_lm_layer_convrot(nn::Ctx& c, int index, const Config& cfg, const LayerConvrot& w, const Rows& r,
+                              float* h, __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk,
+                              int mlp_chunk_rows, bool is_single_kv_slot) {
+  if (r.rows <= 0) return;
+  const int a_step = std::max(attn_chunk, 1), m_step = std::max(mlp_chunk_rows, 1);
+  {
+    auto attn_scope = c.scope();
+    auto qkv = c.alloc<__nv_bfloat16>(r.rows, cfg.qkv_rows());
+    auto attn = c.alloc<__nv_bfloat16>(r.rows, cfg.q_dim());
+    {
+      auto sc = c.scope();
+      const ConvrotPrepared qkv_w = convrot_prepare(c, w.qkv);
+      for (int begin = 0; begin < r.rows; begin += a_step) {
+        auto step = c.scope();
+        const int n = std::min(a_step, r.rows - begin);
+        auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        if (!c.is_measuring())
+          rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln1, n, cfg.hidden, cfg.rms_eps, normed.data,
+                               c.stream);
+        convrot_proj(c, normed.data, n, qkv_w, qkv.slice(begin, n).data);
+      }
+    }
+    attend_lm(c, is_single_kv_slot ? 0 : index, index, cfg, w.q_norm, w.k_norm, r, qkv, attn, prefix_kv, capture);
+    {
+      auto sc = c.scope();
+      const ConvrotPrepared o_w = convrot_prepare(c, w.o);
+      for (int begin = 0; begin < r.rows; begin += a_step) {
+        auto step = c.scope();
+        const int n = std::min(a_step, r.rows - begin);
+        auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        convrot_proj(c, attn.slice(begin, n).data, n, o_w, delta.data);
+        if (!c.is_measuring())
+          add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+      }
+    }
+  }
+  for (int begin = 0; begin < r.rows; begin += m_step) {
+    auto step = c.scope();
+    const int n = std::min(m_step, r.rows - begin);
+    auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
+    {
+      auto gate_sc = c.scope();
+      const ConvrotPrepared gu_w = convrot_prepare(c, w.gate_up);
+      auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+      if (!c.is_measuring())
+        rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln2, n, cfg.hidden, cfg.rms_eps, normed.data,
+                             c.stream);
+      auto gate_up = c.alloc<__nv_bfloat16>(n, 2 * cfg.ffn);
+      convrot_proj(c, normed.data, n, gu_w, gate_up.data);
+      if (!c.is_measuring())
+        linear::bf16::quantize(linear::Input::swiglu, gate_up.data, n, cfg.ffn, act.data, c.stream);
+    }
+    {
+      auto down_sc = c.scope();
+      const ConvrotPrepared d_w = convrot_prepare(c, w.down);
+      auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+      convrot_proj(c, act.data, n, d_w, delta.data);
+      if (!c.is_measuring())
+        add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+    }
+  }
 }
 
 void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerW4A8& w, const Rows& rows, float* h,

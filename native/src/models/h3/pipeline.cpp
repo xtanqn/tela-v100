@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
@@ -122,6 +123,7 @@ std::string identity_of(const model::Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
+  else if (o.vae_decode_precision == vae::DecodePrecision::fp16) id += "|vae_dec=fp16";
   static constexpr const char* k_text_tags[] = {"", "|text_int4=1", "|text=w4a8", "|text=nvfp4", "|text=nvfp4a8", "|text=bf16"};
   id += k_text_tags[static_cast<std::size_t>(o.text_precision)];
   if (!o.plato_key.empty()) id += "|plato_key=" + o.plato_key.string();
@@ -335,6 +337,8 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
+  model.fp8_blocks = false;
+  model.fp8_fold.clear();
 }
 
 std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
@@ -469,6 +473,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
                           .total_s = total_ms / 1000.0, .dit_s = dit_ms / 1000.0, .frames = frames};
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
   write_text(engine::render_line(line));
+  perf::state().phases.finalize();
   perf::state().emit(model::block_count - model.resident_blocks, model::block_count,
                      in.request ? 0.0 : out.encode_ms, dit_ms, in.request ? 0.0 : out.decode_ms, total_ms);
 }
@@ -956,17 +961,30 @@ class H3Pipeline final : public engine::Pipeline {
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
-    if (decode_scratch > model_.arena.capacity()) {
+    {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
       const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
-      if (options_.is_oneshot && mapped + decode_scratch + (std::size_t(256) << 20) > budget) {
+      // One-shot renders never reuse the DiT weights after sampling. Release the
+      // whole DiT working set before VAE decode whenever it would not coexist with
+      // the decode arena inside the budget (checking this regardless of the DiT
+      // arena capacity: a large single-pass arena used to skip eviction entirely
+      // and left VAE squeezed into a few hundred MiB, running ~10x slower/OOM).
+      const std::size_t decode_arena_needed = std::max(model_.arena.capacity(), decode_scratch);
+      if (options_.is_oneshot || mapped + decode_arena_needed + (std::size_t(256) << 20) > budget) {
         if (stream) gpu::sync_setup(stream);
         model_.graph_cache.reset();
         plan::release_caches(model_.plan);
-        model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-        model_.controlnet.reset();
-        is_ready_ = false;
-      } else {
+        if (options_.is_oneshot) {
+          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
+          model_.controlnet.reset();
+          is_ready_ = false;
+        } else {
+          // Park DiT weights to their host snapshot instead of destroying them:
+          // frees the VRAM the VAE decode needs while keeping the engine ready
+          // (serve / warm reuse restores the heap on the next request).
+          park_heaps(model_, stream, "decode_vram");
+        }
+      } else if (decode_scratch > model_.arena.capacity()) {
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
                                 std::size_t(256) << 20, "decode_vram");
       }

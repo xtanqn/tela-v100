@@ -636,6 +636,7 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
 
   std::vector<H3Mode> modes;
   auto add = [&](int qkv, int g, bool sb, bool sr, RingMode rm) {
+    if (model.fp8_blocks && rm == RingMode::linear_2slot) return;
     modes.push_back({qkv, g, sb, sr, rm});
   };
   add(l2_default, 1, false, false, RingMode::block);
@@ -737,6 +738,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   b.out_scratch_bytes = has_control ? std::max(sc.out_scratch, controlnet::scratch_bytes(model, s.rows)) : sc.out_scratch;
   b.mlp_scratch_bytes = sc.mlp_scratch;
   b.attn_ws_bytes = sc.attn_ws;
+  b.fp8_dequant_bytes = model.fp8_blocks ? fp8_block_dequant_bytes(model.weights) : 0;
+  const std::size_t fp8_fold_factors = model.fp8_blocks ? fp8_fold_factors_bytes(model) : 0;
+  b.fp8_fold_factors_bytes = fp8_fold_factors;
+  b.fp8_fold_values_bytes = fp8_fold_factors > 0 ? fp8_fold_values_bytes(model.weights) : 0;
   b.latents.video_floats = s.video_floats;
   b.latents.floats = s.floats;
 
@@ -799,6 +804,15 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
 
   slots.add(b.h, std::size_t(s.rows) * hidden, inputs, head);
+  static const bool fp16safe_on = [] {
+    const char* v = std::getenv("TELA_DIT_FP16SAFE");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  const bool f32_res = [] {
+    const char* a = std::getenv("TELA_DIT_F32RES");
+    return (a && a[0] == '1');
+  }() || fp16safe_on;
+  slots.add(b.h32, f32_res ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.control_latent, has_control ? s.video_floats : 0, setup, head);
   slots.add(b.control_c, has_control ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
@@ -814,6 +828,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.attn_scratch, std::max<std::size_t>(b.attn_scratch_bytes, 256), inputs, attend);
   slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
   slots.add(b.mlp_scratch, std::max<std::size_t>(b.mlp_scratch_bytes, 256), mlp, mlp);
+  slots.add(b.fp8_dequant, b.fp8_dequant_bytes, attention_in, mlp);
+  slots.add(b.fp8_fold_values, b.fp8_fold_values_bytes, attention_in, mlp);
+  slots.add(b.fp8_fold_factors, b.fp8_fold_factors_bytes, attention_in, mlp);
+  slots.add(b.fp8_fold_ws, fp8_fold_factors > 0 ? (std::size_t(64) << 20) : 0, attention_in, mlp);
   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(s.ref_rows) : 0, attention_in, mlp);
   if (mode.ring_mode == RingMode::linear_2slot) {
     if (const std::size_t hdr = compute_mode_metrics(model.weights, mode).max_hdr_bytes; hdr > 0)
@@ -947,7 +965,13 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   std::size_t floor_bytes = 0, slot_bytes = 0;
   if (streaming) {
     slot_bytes = compute_mode_metrics(w, chosen).slot_bytes;
-    final_slots.add(model.buffers.stream_ring, 2 * slot_bytes, attention_in, mlp);
+    // Must match the slot count used by run_dit_blocks_eager (TELA_DIT_RING_SLOTS).
+    static const int ring_slots = [] {
+      const char* v = std::getenv("TELA_DIT_RING_SLOTS");
+      const int n = v ? std::atoi(v) : 0;
+      return n > 0 ? n : 2;
+    }();
+    final_slots.add(model.buffers.stream_ring, std::size_t(ring_slots) * slot_bytes, attention_in, mlp);
   } else if (chosen_idx == 0 && stage_bytes > final_slots.peak() &&
              model.heap.used() + model.branch_heap.used() + plan.extra_vram[0] + stage_bytes <= plan.budget) {
     floor_bytes = stage_bytes;

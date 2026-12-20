@@ -49,6 +49,8 @@ struct LayerNorm {
 };
 
 void add_inplace(Ctx& c, Tensor<__nv_bfloat16> dst, Tensor<const __nv_bfloat16> src);
+// Scaled-domain add: src holds values divided by src_scale (fp16 chain).
+void add_inplace(Ctx& c, Tensor<__nv_bfloat16> dst, Tensor<const __nv_bfloat16> src, float src_scale);
 void add_gated(Ctx& c, const Gate& gate, Tensor<const __nv_bfloat16> y);
 
 struct Gate {
@@ -59,14 +61,18 @@ struct Gate {
   int count = 0;
   int begin = 0;
   const std::int32_t* row_mod = nullptr;
+  // Scaled-domain (Sol-Attn fp16 chain): when > 1, y holds values divided by
+  // y_scale; add_gated multiplies them back before the gate product. 1 = real
+  // domain (default).
+  float y_scale = 1.f;
 
   static constexpr Gate make(Tensor<__nv_bfloat16> h, const float* scale) noexcept {
-    return {h, scale, 0, nullptr, 0, 0, nullptr};
+    return {h, scale, 0, nullptr, 0, 0, nullptr, 1.f};
   }
   static constexpr Gate ranged(Tensor<__nv_bfloat16> h, const float* scale, int stride,
                                const norm::Range* ranges, int count, int begin = 0,
                                const std::int32_t* row_mod = nullptr) noexcept {
-    return {h, scale, stride, ranges, count, begin, row_mod};
+    return {h, scale, stride, ranges, count, begin, row_mod, 1.f};
   }
 
   constexpr bool is_ranged() const noexcept { return (ranges != nullptr && count > 0) || row_mod != nullptr; }
@@ -74,7 +80,7 @@ struct Gate {
   Gate slice(int r0, int n) const {
     if (begin < 0 || begin > h.rows || r0 < 0 || n < 0 || r0 > h.rows - begin || n > h.rows - begin - r0) [[unlikely]]
       detail::throw_oob("Gate::slice", std::int64_t(begin) + r0, n, h.rows);
-    return {h, scale, stride, ranges, count, begin + r0, row_mod};
+    return {h, scale, stride, ranges, count, begin + r0, row_mod, y_scale};
   }
 
   linear::Gate raw() const noexcept { return {h.data, scale, stride, ranges, count, begin, row_mod}; }

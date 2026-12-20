@@ -70,6 +70,8 @@ ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, in
 ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
                                   double target_fps = 24.0);
 
+// Writes the mp4 via ffmpeg; on return, outputs.mux_ms holds the wall-clock
+// write time (previously untracked - ComfyUI-visible as the "save video" step).
 void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image);

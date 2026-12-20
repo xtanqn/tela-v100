@@ -323,20 +323,97 @@ __device__ __forceinline__ void cp_async_wait() {
 #endif
 }
 
+__device__ __forceinline__ uint32_t int4_ldm_u16(uint32_t addr) {
+  uint16_t v;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(addr));
+  return v;
+}
+
 __device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                : "=r"(r0), "=r"(r1)
                : "r"(addr));
+#else
+  const uint32_t lane = threadIdx.x & 31u, row = lane >> 2, colpair = lane & 3u;
+  uint32_t out[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const uint32_t ra = __shfl_sync(0xffffffffu, addr, j * 8 + int(row));
+    out[j] = int4_ldm_u16(ra + colpair * 4) | (int4_ldm_u16(ra + colpair * 4 + 2) << 16);
+  }
+  r0 = out[0]; r1 = out[1];
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
                                                    std::uint32_t& r3, const void* smem_ptr) {
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                : "r"(addr));
+#else
+  const uint32_t lane = threadIdx.x & 31u, row = lane >> 2, colpair = lane & 3u;
+  uint32_t out[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t ra = __shfl_sync(0xffffffffu, addr, j * 8 + int(row));
+    out[j] = int4_ldm_u16(ra + colpair * 4) | (int4_ldm_u16(ra + colpair * 4 + 2) << 16);
+  }
+  r0 = out[0]; r1 = out[1]; r2 = out[2]; r3 = out[3];
+#endif
 }
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+template <bool Account>
+__device__ __noinline__ void mma_s4_m16n8k64_emul(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                     std::uint32_t b1) {
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t g = lane >> 2, p = lane & 3u;
+  int arow0[64], arow8[64], bcol[2][64];
+  auto s4 = [](std::uint32_t r, int i) { const int v = int((r >> (4 * i)) & 0xfu); return v >= 8 ? v - 16 : v; };
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const std::uint32_t src = g * 4 + q;
+    const std::uint32_t va0 = __shfl_sync(0xffffffffu, a0, src);
+    const std::uint32_t va1 = __shfl_sync(0xffffffffu, a1, src);
+    const std::uint32_t va2 = __shfl_sync(0xffffffffu, a2, src);
+    const std::uint32_t va3 = __shfl_sync(0xffffffffu, a3, src);
+    for (int i = 0; i < 8; ++i) {
+      arow0[8 * q + i] = s4(va0, i);
+      arow0[32 + 8 * q + i] = s4(va2, i);
+      arow8[8 * q + i] = s4(va1, i);
+      arow8[32 + 8 * q + i] = s4(va3, i);
+    }
+  }
+#pragma unroll
+  for (int cc = 0; cc < 2; ++cc) {
+    const std::uint32_t col = p * 2 + cc;
+    for (int q = 0; q < 4; ++q) {
+      const std::uint32_t src = col * 4 + q;
+      const std::uint32_t vb0 = __shfl_sync(0xffffffffu, b0, src);
+      const std::uint32_t vb1 = __shfl_sync(0xffffffffu, b1, src);
+      for (int i = 0; i < 8; ++i) {
+        bcol[cc][8 * q + i] = s4(vb0, i);
+        bcol[cc][32 + 8 * q + i] = s4(vb1, i);
+      }
+    }
+  }
+  long long r0 = Account ? d0 : 0, r1 = Account ? d1 : 0, r2 = Account ? d2 : 0, r3 = Account ? d3 : 0;
+  for (int k = 0; k < 64; ++k) {
+    r0 += (long long)arow0[k] * bcol[0][k];
+    r1 += (long long)arow0[k] * bcol[1][k];
+    r2 += (long long)arow8[k] * bcol[0][k];
+    r3 += (long long)arow8[k] * bcol[1][k];
+  }
+  auto sat = [](long long v) { return v > 2147483647ll ? 2147483647 : (v < -2147483648ll ? -2147483648ll : (int)v); };
+  d0 = sat(r0); d1 = sat(r1); d2 = sat(r2); d3 = sat(r3);
+}
+#endif
 
 __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                      std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
@@ -349,7 +426,7 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
       : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
                : "=r"(d0), "=r"(d1)
                : "r"(a0), "r"(b0), "r"(z), "r"(z));
@@ -362,6 +439,8 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d2), "+r"(d3)
                : "r"(a3), "r"(b1));
+#else
+  mma_s4_m16n8k64_emul<false>(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1);
 #endif
 }
 
@@ -375,7 +454,7 @@ __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d0), "+r"(d1)
                : "r"(a0), "r"(b0));
@@ -388,6 +467,8 @@ __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d2), "+r"(d3)
                : "r"(a3), "r"(b1));
+#else
+  mma_s4_m16n8k64_emul<true>(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1);
 #endif
 }
 

@@ -3,6 +3,8 @@
 #include <format>
 #include <string>
 
+#include <cuda_runtime.h>
+
 #include "core/log.h"
 
 namespace tela::perf {
@@ -15,6 +17,73 @@ std::string format_fusion(const Fusion& f) {
   return std::format("OFF({})", reason ? reason : "unknown");
 }
 
+}
+
+
+// ---- Phases (CUDA event based) ----
+// cudaEventCreate is a synchronizing call: with 4 phases per block x 50 blocks
+// x 4 steps it stalled the pipeline by ~20s. Reuse events from a fixed pool
+// instead (events are re-recordable without re-creation); finalize only
+// queries elapsed time and resets for the next render.
+
+namespace {
+cudaEvent_t pool_get(std::vector<void*>& pool, std::size_t i) {
+  while (pool.size() <= i) {
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreate(&ev) != cudaSuccess) return nullptr;
+    pool.push_back(static_cast<void*>(ev));
+  }
+  return static_cast<cudaEvent_t>(pool[i]);
+}
+}  // namespace
+
+void Phases::begin_linear(CUstream* s) {
+  Pair p;
+  p.start = pool_get(linear_pool_, linear.size() * 2);
+  p.end = pool_get(linear_pool_, linear.size() * 2 + 1);
+  if (!p.start || !p.end) return;
+  p.valid = true;
+  cudaEventRecord(static_cast<cudaEvent_t>(p.start), reinterpret_cast<cudaStream_t>(s));
+  linear.push_back(p);
+}
+void Phases::end_linear(CUstream* s) {
+  if (linear.empty()) return;
+  cudaEventRecord(static_cast<cudaEvent_t>(linear.back().end), reinterpret_cast<cudaStream_t>(s));
+}
+void Phases::begin_attention(CUstream* s) {
+  Pair p;
+  p.start = pool_get(attention_pool_, attention.size() * 2);
+  p.end = pool_get(attention_pool_, attention.size() * 2 + 1);
+  if (!p.start || !p.end) return;
+  p.valid = true;
+  cudaEventRecord(static_cast<cudaEvent_t>(p.start), reinterpret_cast<cudaStream_t>(s));
+  attention.push_back(p);
+}
+void Phases::end_attention(CUstream* s) {
+  if (attention.empty()) return;
+  cudaEventRecord(static_cast<cudaEvent_t>(attention.back().end), reinterpret_cast<cudaStream_t>(s));
+}
+void Phases::finalize() {
+  auto sum = [](std::vector<Pair>& v) {
+    double total = 0.0;
+    for (Pair& p : v) {
+      if (!p.valid) continue;
+      float ms = 0.f;
+      if (cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(p.start), static_cast<cudaEvent_t>(p.end)) == cudaSuccess)
+        total += ms;
+      p.valid = false;  // slot reused next render; events stay in the pool
+    }
+    v.clear();
+    return total;
+  };
+  linear_ms = sum(linear);
+  attention_ms = sum(attention);
+}
+void Phases::reset() noexcept {
+  linear.clear();
+  attention.clear();
+  linear_ms = -1.0;
+  attention_ms = -1.0;
 }
 
 State& state() {
@@ -94,14 +163,19 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
     std::lock_guard<std::mutex> lk(notes_mu);
     if (!vram_plan.empty()) vram_field = " vram_plan=" + vram_plan;
   }
+  const double lin_s = phases.linear_ms / 1000.0;
+  const double attn_s = phases.attention_ms / 1000.0;
   log(std::format(
       "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} ref_cache={} "
       "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={}{} "
-      "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s{}",
+      "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s dit_phases(lin={:.1f}s attn={:.1f}s){}",
       format_fusion(qkv_chunk), format_fusion(quant_norm), format_fusion(attn_gate),
       format_fusion(swiglu_quant), format_fusion(mlp_gate), cuda_graph_summary(), ref_cache_summary(), text_ev, parks,
       streamed_blocks, total_blocks, overlap ? "ON" : "OFF", limit_field, enc_ms / 1000.0, dit_ms / 1000.0,
-      vae_ms / 1000.0, total_ms / 1000.0, vram_field), {});
+      vae_ms / 1000.0, total_ms / 1000.0,
+      phases.linear_ms / 1000.0,
+      phases.attention_ms / 1000.0,
+      vram_field), {});
 
   std::string warns;
   auto add_warn = [&](std::string_view item) {

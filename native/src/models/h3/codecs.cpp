@@ -155,6 +155,8 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
     case vae::DecodePrecision::int8: return "int8";
     case vae::DecodePrecision::int8_bf16: return "int8:bf16";
     case vae::DecodePrecision::int4: return "w4a4";
+    case vae::DecodePrecision::bf16: return "bf16";
+    case vae::DecodePrecision::fp16: return "fp16";
   }
   return "int8";
 }
@@ -370,8 +372,14 @@ struct Codecs::Impl {
   vae::Encoder& ensure_video_enc() const {
     return ensure_slot(video_enc, [&] {
       check_file(paths.video_vae, "video VAE encoder");
+      // V100 (sm_70) has no INT8 tensor cores; force the fp16 encode path below sm_75.
+      int dev = 0, major = 0, minor = 0;
+      cudaGetDevice(&dev);
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+      const bool enc_int8 = paths.is_vae_encode_int8 && (major > 7 || (major == 7 && minor >= 5));
       auto loaded = vae::Encoder::load(
-          paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
+          paths.video_vae, enc_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
       loaded->set_vram_budget(vram_budget.load(std::memory_order_acquire));
       return loaded;
     });
@@ -1207,9 +1215,16 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                                          AudioWindow audio_window) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
+  int dec_layers = 36;
+  if (!impl_->use_image_vae(t)) {
+    std::error_code ec;
+    if (!impl_->paths.video_vae_decode.empty() && fs::exists(impl_->paths.video_vae_decode, ec) && !ec) {
+      try { dec_layers = vae::Decoder::checkpoint_layers(impl_->paths.video_vae_decode); } catch (...) {}
+    }
+  }
   std::size_t need = impl_->use_image_vae(t)
                          ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w, impl_->vram_budget.load(std::memory_order_acquire))
-                         : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision, impl_->vram_budget.load(std::memory_order_acquire));
+                         : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision, impl_->vram_budget.load(std::memory_order_acquire), dec_layers);
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(audio_t));
   return need;
@@ -1246,11 +1261,17 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
     log("decode", "video_vae: " + out.vae_label);
     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
-    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.frame_count = dec_vid.output_frames_for(request.video_t);
     out.width = request.video_w * 16;
     out.height = request.video_h * 16;
     out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,
                                 arena.at(0), arena.capacity(), stream);
+    if (std::getenv("TELA_VAE_DEBUG")) {
+      const std::size_t expected = std::size_t(out.frame_count) * out.width * out.height * 3;
+      std::printf("[vae-dec] host frames=%d bytes=%zu expected=%zu\n",
+                  out.frame_count, out.frames.size(), expected);
+      std::fflush(stdout);
+    }
   }
   if (audio_mode == AudioMode::none || request.audio_t <= 0) return out;
   if (needs_audio_decode(audio_mode, audio_window)) {

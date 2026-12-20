@@ -51,6 +51,7 @@ Source source(const Args& args, int queries) {
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  if (path == Path::sol) return sol_workspace_bytes(rows, heads);
   const std::size_t dense = dense_bytes(path, eff_kv, heads);
   if (kv_rows > 0 && kv_rows != rows) return dense;
   if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
@@ -86,6 +87,10 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     throw std::runtime_error("attend: non-square kv_rows requires plan.order == nullptr");
   if (!separate && eff_kv != args.rows)
     throw std::runtime_error("attend: packed qkv requires kv_rows == rows");
+
+  // Sol runs its own route on the sm_70 kernels, so it takes over before any of
+  // the Spark plan machinery below.
+  if (args.path == Path::sol) return attend_sol_dispatch(args, plan, stream);
 
   Source src = source(args, plan.rows.active_rows);
   if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;

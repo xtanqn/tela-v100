@@ -32,6 +32,11 @@ struct Linear {
   linear::Path path = linear::Path::base;
   std::span<const lora::Factors> branch{};
   int chunk_rows = 4096;
+  // Sol-Attn style fp16 GEMM pre-scale (log2). >= 0 routes this layer's bf16
+  // GEMM through cuBLASLt fp16: activations divided by 2^scale_bits (0 = no
+  // pre-scale), output restored via alpha. -1 (default) keeps the bf16 kernel.
+  // Set on the DiT's linear layers when TELA_F16_SPILL=1; fc2 carries 7.
+  int f16_scale_bits = -1;
 
   constexpr int out_features() const noexcept { return w.rows; }
   constexpr int in_features() const noexcept { return w.cols; }

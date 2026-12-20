@@ -736,7 +736,8 @@ void run_clips(const RenderCli& cli) {
         log("clip", "i=" + std::to_string(i + 1) + "/" + std::to_string(run_count) + " guide=" + guide_str +
                         " out=" + dst.string() + " hit=" + std::to_string(out.is_cache_hit) +
                         " encode_ms=" + std::to_string(out.encode_ms) + " sample_ms=" + std::to_string(out.sample_ms) +
-                        " decode_ms=" + std::to_string(out.decode_ms) + " s=" + std::to_string(seconds));
+                        " decode_ms=" + std::to_string(out.decode_ms) + " mux_ms=" + std::to_string(out.mux_ms) +
+                        " s=" + std::to_string(seconds));
       } else {
         log("saved", dst.string());
       }

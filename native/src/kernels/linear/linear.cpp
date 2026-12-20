@@ -26,6 +26,7 @@ constexpr Kind kind_of(Format format, Path path) {
     case Format::int8: return Kind::int8;
     case Format::int4: return path == Path::w4a8 ? Kind::w4a8 : Kind::int4;
     case Format::nvfp4: return Kind::nvfp4;
+    case Format::fp8: return Kind::int8;  // same layout family: codes + f32 scales
   }
   unreachable();
 }
@@ -39,6 +40,7 @@ std::size_t weight_bytes(Format format, int rows, int cols) {
     case Format::bf16: return codes * sizeof(__nv_bfloat16);
     case Format::int4: return int4::weight_bytes(rows, cols, int4::default_rank, int4::default_group_size);
     case Format::nvfp4: return nvfp4::weight_bytes(rows, cols);
+    case Format::fp8: return round_up(codes, 256) + round_up(std::size_t(rows) * sizeof(float), 256);
   }
   unreachable();
 }
@@ -51,11 +53,11 @@ Weight slice_rows(const Weight& w, Format format, int row_begin, int count) {
   if (w.bias) out.bias = w.bias + row_begin;
   if (w.codes) {
     const std::size_t row_bytes = format == Format::bf16 ? std::size_t(w.cols) * 2
-                                  : format == Format::int8 ? std::size_t(w.cols)
-                                                           : std::size_t(w.cols / 2);
+                                  : (format == Format::int8 || format == Format::fp8) ? std::size_t(w.cols)
+                                                                                        : std::size_t(w.cols / 2);
     out.codes = static_cast<std::byte*>(w.codes) + std::size_t(row_begin) * row_bytes;
   }
-  if (format == Format::int8) {
+  if (format == Format::int8 || format == Format::fp8) {
     if (w.scale) out.scale = w.scale + row_begin;
   } else if (format == Format::int4 || format == Format::nvfp4) {
     if (format == Format::int4 && w.w_scale) out.w_scale = w.w_scale + row_begin;
@@ -176,6 +178,7 @@ void quantize_weight(Format format, const float* w, std::optional<std::uint64_t>
   switch (format) {
     case Format::int8: return int8::quantize_weight(w, seed, out, stream);
     case Format::bf16: return bf16::quantize_weight(w, out, stream);
+    case Format::fp8: return fp8_quantize_weight(w, out, stream);
     case Format::int4:
       throw std::invalid_argument("int4 weights require SVDQuant calibration (calibrate_int4) or pre-calibrated checkpoint");
     case Format::nvfp4:
@@ -190,6 +193,7 @@ void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t 
     case Format::bf16: return bf16::dequantize_weight(w, out, stream);
     case Format::int4: throw std::invalid_argument("int4 dequantize_weight is not supported");
     case Format::nvfp4: return nvfp4::dequantize_weight(w, out, stream);
+    case Format::fp8: return fp8_dequantize_weight(w, out, stream);
   }
 }
 

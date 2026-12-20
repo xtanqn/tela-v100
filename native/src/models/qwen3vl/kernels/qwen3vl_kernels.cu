@@ -9,6 +9,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -738,6 +739,78 @@ void widen_bf16(const __nv_bfloat16* src, float* dst, std::size_t n, cudaStream_
   CUDA_CHECK(cudaGetLastError());
 }
 
+}
+
+namespace {
+
+// Packed signed INT4 row-major weights: low nibble = even column, high nibble
+// = odd column (ComfyUI/comfy_kitchen _pack_int4_row_major convention).
+__global__ void convrot_dequant_i4_to_f16_kernel(const std::int8_t* __restrict__ packed,
+                                                 const float* __restrict__ row_scale, int rows, int packed_cols,
+                                                 __half* __restrict__ out) {
+  const std::size_t total = std::size_t(rows) * std::size_t(packed_cols);
+  const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = thread; i < total; i += stride) {
+    const int r = int(i / std::size_t(packed_cols));
+    const int pc = int(i % std::size_t(packed_cols));
+    const unsigned byte = static_cast<unsigned char>(packed[i]);
+    int lo = int(byte & 0xFu);
+    int hi = int((byte >> 4) & 0xFu);
+    if (lo >= 8) lo -= 16;
+    if (hi >= 8) hi -= 16;
+    const float s = row_scale[r];
+    reinterpret_cast<__half2*>(out)[i] = __floats2half2_rn(float(lo) * s, float(hi) * s);
+  }
+}
+
+// Regular Hadamard-256 rotation (H = h4 kron^4 / 16, h4 = regular 4x4) along
+// each 256-wide group of a bf16 activation row, written as fp16 for GEMM.
+__global__ void __launch_bounds__(64) convrot_rotate_kernel(const __nv_bfloat16* __restrict__ x,
+                                                            __half* __restrict__ out, int cols, int groups) {
+  const int gid = int(blockIdx.x);
+  const int row = gid / groups, group = gid % groups;
+  __shared__ float buf[256];
+  const __nv_bfloat16* src = x + std::size_t(row) * cols + std::size_t(group) * 256;
+  for (int i = threadIdx.x; i < 256; i += 64) buf[i] = __bfloat162float(src[i]);
+  __syncthreads();
+  const int t = int(threadIdx.x);
+#pragma unroll
+  for (int s = 1; s <= 64; s *= 4) {
+    const int block = t / s;
+    const int off = t % s;
+    const int i0 = block * 4 * s + off;
+    const int i1 = i0 + s, i2 = i0 + 2 * s, i3 = i0 + 3 * s;
+    const float a0 = buf[i0], a1 = buf[i1], a2 = buf[i2], a3 = buf[i3];
+    const float sum = (a0 + a1) + (a2 + a3);
+    buf[i0] = sum - 2.f * a3;
+    buf[i1] = sum - 2.f * a2;
+    buf[i2] = sum - 2.f * a1;
+    buf[i3] = sum - 2.f * a0;
+    __syncthreads();
+  }
+  __half* dst = out + std::size_t(row) * cols + std::size_t(group) * 256;
+  for (int i = t; i < 256; i += 64) dst[i] = __float2half_rn(buf[i] * 0.0625f);
+}
+
+}  // namespace
+
+void convrot_dequant_i4_to_f16(const std::int8_t* packed, const float* row_scale, int rows, int cols, __half* out,
+                               cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  const int packed_cols = cols / 2;
+  const std::size_t total = std::size_t(rows) * std::size_t(packed_cols);
+  const int blocks = int(std::min<std::size_t>(4096, std::max<std::size_t>(1, (total + k_block_threads - 1) / k_block_threads)));
+  convrot_dequant_i4_to_f16_kernel<<<blocks, k_block_threads, 0, stream>>>(packed, row_scale, rows, packed_cols, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void convrot_rotate_bf16_to_f16(const __nv_bfloat16* x, int rows, int cols, __half* out, cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  if (cols % 256 != 0) throw std::invalid_argument("convrot_rotate_bf16_to_f16: cols must be a multiple of 256");
+  const int groups = cols / 256;
+  convrot_rotate_kernel<<<rows * groups, 64, 0, stream>>>(x, out, cols, groups);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }

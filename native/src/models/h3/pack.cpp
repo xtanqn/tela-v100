@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <numbers>
 #include <span>
@@ -621,6 +623,20 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
       r.clean_audio.assign(audio_floats, 0.f);
       r.mask_audio.clear();
     }
+  }
+  if (const char* nf = std::getenv("TELA_NOISE_FILE")) {
+    // Debug/validation hook: override the Philox initial noise with a raw f32
+    // [video_floats | audio_floats] file (e.g. ComfyUI torch.randn seed noise).
+    FILE* f = std::fopen(nf, "rb");
+    if (!f) fail(std::string("pack: cannot open TELA_NOISE_FILE ") + nf);
+    auto read_vec = [&](std::vector<float>& v, const char* what) {
+      if (v.empty()) return;
+      if (std::fread(v.data(), sizeof(float), v.size(), f) != v.size())
+        fail(std::string("pack: short read in TELA_NOISE_FILE at ") + what);
+    };
+    read_vec(r.noise_video, "video");
+    read_vec(r.noise_audio, "audio");
+    std::fclose(f);
   }
   if (settings.resume_step > 0) {
     if (settings.resume_step >= int(settings.knots.size()) - 1)

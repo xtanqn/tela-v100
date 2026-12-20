@@ -5,12 +5,48 @@
 #include "core/perf.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
 
 namespace tela {
 namespace {
+
+// DEBUG (TELA_UPLOAD_PROFILE=1): where upload_batch actually spends its time.
+struct UploadProfile {
+  bool on = std::getenv("TELA_UPLOAD_PROFILE") != nullptr;
+  double acquire_ms = 0, copy_ms = 0, h2d_ms = 0, total_ms = 0;
+  std::size_t staged_bytes = 0, direct_bytes = 0;
+  long batches = 0, staged_batches = 0, direct_batches = 0;
+  ~UploadProfile() {
+    if (!on || batches == 0) return;
+    const double gib = double(staged_bytes + direct_bytes) / (1024.0 * 1024.0 * 1024.0);
+    std::printf("[upload-profile] batches=%ld (staged=%ld direct=%ld) bytes=%.2f GiB total=%.2fs\n", batches,
+                staged_batches, direct_batches, gib, total_ms / 1e3);
+    std::printf("[upload-profile]   acquire_slot(sync)=%.2fs  run_copy=%.2fs  h2d_enqueue=%.2fs\n", acquire_ms / 1e3,
+                copy_ms / 1e3, h2d_ms / 1e3);
+    std::printf("[upload-profile]   effective=%.2f GB/s\n", total_ms > 0 ? gib / (total_ms / 1e3) : 0.0);
+    std::fflush(stdout);
+  }
+};
+
+UploadProfile& upload_profile() {
+  static UploadProfile p;
+  return p;
+}
+
+struct UploadClock {
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  double lap() {
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+    t0 = now;
+    return ms;
+  }
+};
 
 bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::size_t align) noexcept {
   const std::size_t mask = align - 1;
@@ -239,9 +275,12 @@ void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, st
 
 void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream) {
   auto* dst = static_cast<std::byte*>(dst_dev);
+  UploadProfile& prof = upload_profile();
   for (std::size_t off = 0; off < src.bytes;) {
     const std::size_t chunk = std::min(slot_bytes_, src.bytes - off);
+    UploadClock c;
     std::byte* slot_buf = acquire_slot();
+    prof.acquire_ms += c.lap();
     std::size_t delta = 0;
     if (src.file) {
       const std::size_t file_off = src.offset_bytes + off;
@@ -251,7 +290,10 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
     } else {
       run_copy(slot_buf, src.data + off, chunk);
     }
+    prof.copy_ms += c.lap();
     CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf + delta, chunk, cudaMemcpyHostToDevice, stream));
+    prof.h2d_ms += c.lap();
+    prof.staged_bytes += chunk;
     submit_slot(stream);
     off += chunk;
   }
@@ -259,12 +301,16 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
 
 void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
+  UploadProfile& prof = upload_profile();
+  UploadClock clk;
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
+  ++prof.batches;
   if (!ensure_gpu()) {
     bool needs_sync = false;
     for (std::size_t idx : order) {
       const DevCopy& c = copies[idx];
+      prof.direct_bytes += c.src.bytes;
       if (c.src.file && c.src.file->prefers_cached_read()) {
         upload_bounce(c.dst_dev, c.src.file, c.src.offset_bytes, c.src.bytes, stream);
         needs_sync = false;
@@ -274,8 +320,11 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
       CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, c.src.ptr(), c.src.bytes, cudaMemcpyHostToDevice, stream));
     }
     if (needs_sync) gpu::sync_setup(stream);
+    ++prof.direct_batches;
+    prof.total_ms += clk.lap();
     return;
   }
+  ++prof.staged_batches;
 
   for (std::size_t i = 0; i < order.size();) {
     const DevCopy& first = copies[order[i]];
@@ -285,7 +334,9 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
         ++i;
         continue;
       }
+      UploadClock c2;
       std::byte* slot_buf = acquire_slot();
+      prof.acquire_ms += c2.lap();
       std::size_t used = 0;
       bool queued = false;
       try {
@@ -295,8 +346,11 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
           const std::size_t aligned_used = round_up(used, std::size_t(16));
           if (aligned_used + item.src.bytes > slot_bytes_) break;
           run_copy(slot_buf + aligned_used, item.src.data, item.src.bytes);
+          prof.copy_ms += c2.lap();
           CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used, item.src.bytes,
                                      cudaMemcpyHostToDevice, stream));
+          prof.h2d_ms += c2.lap();
+          prof.staged_bytes += item.src.bytes;
           used = aligned_used + item.src.bytes;
           queued = true;
           ++i;
@@ -360,6 +414,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     }
     if (queued) submit_slot(stream);
   }
+  prof.total_ms += clk.lap();
 }
 
 void PinnedUploader::download_chunks(const void* src_dev, std::size_t bytes, cudaStream_t stream,

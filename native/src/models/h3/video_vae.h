@@ -61,6 +61,8 @@ enum class DecodePrecision : std::uint8_t {
   int8,
   int8_bf16,
   int4,
+  bf16,
+  fp16,
 };
 
 class Decoder {
@@ -74,8 +76,13 @@ class Decoder {
   Decoder& operator=(const Decoder&) = delete;
 
   static int output_frames(int latent_t);
-  static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8) noexcept;
-  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
+  int output_frames_for(int latent_t) const;
+  static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8, int dec_layers = 36) noexcept;
+  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0,
+                                   int dec_layers = 36);
+  // Decoder block count read from the checkpoint header: 36 for the standard
+  // VAE, 24 for the Sol variant.
+  static int checkpoint_layers(const std::filesystem::path& checkpoint);
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;

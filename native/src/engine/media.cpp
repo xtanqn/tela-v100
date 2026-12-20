@@ -1,5 +1,7 @@
 #include "engine/media.h"
 
+#include <chrono>
+
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/inpaint.h"
@@ -611,6 +613,7 @@ int default_video_crf() {
 }
 
 void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
+  const auto mux_t0 = std::chrono::steady_clock::now();
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
@@ -643,6 +646,9 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
     throw;
   }
   if (is_sound) fs::remove(sound);
+  if (out.mux_ms == 0.0)
+    const_cast<tela_outputs&>(out).mux_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mux_t0).count();
 }
 
 void write_image(const tela_outputs& out, const fs::path& image) {

@@ -8,6 +8,13 @@
 
 namespace tela::kernels {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define TELA_MMA_FN __noinline__
+#else
+#define TELA_MMA_FN __forceinline__
+#endif
+
+
 __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
@@ -20,25 +27,88 @@ __device__ __forceinline__ uint32_t pack_f16x2_scaled(float2 f, float s) {
 #endif
 
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
+__device__ TELA_MMA_FN void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
                                                  uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(b0));
   asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
+  // sm70: emulate m16n8k16 with two native m8n8k4 MMAs (4 lane-groups each) + warp shuffles.
+  // m8n8k4 fragment layout (empirically verified, see scratch/m8n8_probe2.cu + sm70_prim_test.cu):
+  //   group G = (lane>>2)&3; local idx = ((lane>>4)<<2) | (lane&3)  (0..7)
+  //   A[local idx r] = halves A[r][k0..k3] in (a0.lo,a0.hi,a1.lo,a1.hi)
+  //   B[local idx c] = halves B[k0..k3][c] in (b0.lo,b0.hi,b1.lo,b1.hi)
+  //   D(r,c) sits at lane h_out*16 + G*4 + s_out, d-index i:
+  //     h_out = r>>2; s_out = (((c>>1)&1)<<1) | (r&1);
+  //     i = (((c>>2)&1)<<2) | (((r>>1)&1)<<1) | (c&1)
+  // Each m8n8k4 call spreads 4 independent 8x8x4 tiles across the 4 lane-groups:
+  //   G bit0 selects k-half (k0..7 vs k8..15), G bit1 selects row-half (rows 0..7 vs 8..15).
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t gl = (lane >> 2) & 3u;
+  const uint32_t gb0 = gl & 1u, gb1 = (gl >> 1) & 1u;
+  const uint32_t idx = ((lane >> 4) << 2) | (lane & 3u);
+  const uint32_t areg = (gb0 << 1) | gb1;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const uint32_t s0 = idx * 4u + static_cast<uint32_t>(2 * c);
+    const uint32_t s1 = s0 + 1u;
+    const uint32_t a00 = __shfl_sync(0xffffffffu, a[0], s0);
+    const uint32_t a10 = __shfl_sync(0xffffffffu, a[1], s0);
+    const uint32_t a20 = __shfl_sync(0xffffffffu, a[2], s0);
+    const uint32_t a30 = __shfl_sync(0xffffffffu, a[3], s0);
+    const uint32_t a01 = __shfl_sync(0xffffffffu, a[0], s1);
+    const uint32_t a11 = __shfl_sync(0xffffffffu, a[1], s1);
+    const uint32_t a21 = __shfl_sync(0xffffffffu, a[2], s1);
+    const uint32_t a31 = __shfl_sync(0xffffffffu, a[3], s1);
+    const uint32_t a_lo = (areg == 0u) ? a00 : (areg == 1u) ? a10 : (areg == 2u) ? a20 : a30;
+    const uint32_t a_hi = (areg == 0u) ? a01 : (areg == 1u) ? a11 : (areg == 2u) ? a21 : a31;
+    const uint32_t b00 = __shfl_sync(0xffffffffu, b0, s0);
+    const uint32_t b10 = __shfl_sync(0xffffffffu, b1, s0);
+    const uint32_t b01 = __shfl_sync(0xffffffffu, b0, s1);
+    const uint32_t b11 = __shfl_sync(0xffffffffu, b1, s1);
+    const uint32_t b_lo = gb0 ? b10 : b00;
+    const uint32_t b_hi = gb0 ? b11 : b01;
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+          "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+        : "r"(a_lo), "r"(a_hi), "r"(b_lo), "r"(b_hi));
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+  const uint32_t r = lane >> 2, t = lane & 3u;
+  const uint32_t p_tl = ((r >= 4u) ? 16u : 0u) + (((t & 1u) << 1) | (r & 1u));
+  const uint32_t p_th = p_tl + 8u;
+  const uint32_t m = (((t >> 1) & 1u) << 1) | ((r >> 1) & 1u);
+  float tl0[4], tl1[4], th0[4], th1[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    tl0[j] = __shfl_sync(0xffffffffu, acc[2 * j], p_tl);
+    tl1[j] = __shfl_sync(0xffffffffu, acc[2 * j + 1], p_tl);
+    th0[j] = __shfl_sync(0xffffffffu, acc[2 * j], p_th);
+    th1[j] = __shfl_sync(0xffffffffu, acc[2 * j + 1], p_th);
+  }
+  const float v0 = (m == 0u) ? tl0[0] : (m == 1u) ? tl0[1] : (m == 2u) ? tl0[2] : tl0[3];
+  const float v1 = (m == 0u) ? tl1[0] : (m == 1u) ? tl1[1] : (m == 2u) ? tl1[2] : tl1[3];
+  const float v2 = (m == 0u) ? th0[0] : (m == 1u) ? th0[1] : (m == 2u) ? th0[2] : th0[3];
+  const float v3 = (m == 0u) ? th1[0] : (m == 1u) ? th1[1] : (m == 2u) ? th1[2] : th1[3];
+  d[0] += v0; d[1] += v1; d[2] += v2; d[3] += v3;
 #endif
 }
 
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
-__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
+__device__ TELA_MMA_FN void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
                                                   uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -82,6 +152,56 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t 
 #endif
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+template <bool ASigned>
+__device__ TELA_MMA_FN void mma_m16n8k32_s8_emul(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0,
+                                                       uint32_t b1) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t g = lane >> 2, p = lane & 3u;
+  int arow0[32], arow8[32], bcol[2][32];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint32_t src = g * 4 + q;
+    const uint32_t v0 = __shfl_sync(0xffffffffu, a[0], src);
+    const uint32_t v1 = __shfl_sync(0xffffffffu, a[1], src);
+    const uint32_t v2 = __shfl_sync(0xffffffffu, a[2], src);
+    const uint32_t v3 = __shfl_sync(0xffffffffu, a[3], src);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t b0v = (v0 >> (8 * i)) & 0xffu, b1v = (v1 >> (8 * i)) & 0xffu;
+      const uint32_t b2v = (v2 >> (8 * i)) & 0xffu, b3v = (v3 >> (8 * i)) & 0xffu;
+      if constexpr (ASigned) {
+        arow0[4 * q + i] = int8_t(uint8_t(b0v)); arow0[16 + 4 * q + i] = int8_t(uint8_t(b2v));
+        arow8[4 * q + i] = int8_t(uint8_t(b1v)); arow8[16 + 4 * q + i] = int8_t(uint8_t(b3v));
+      } else {
+        arow0[4 * q + i] = int(b0v); arow0[16 + 4 * q + i] = int(b2v);
+        arow8[4 * q + i] = int(b1v); arow8[16 + 4 * q + i] = int(b3v);
+      }
+    }
+  }
+#pragma unroll
+  for (int cc = 0; cc < 2; ++cc) {
+    const uint32_t col = p * 2 + cc;
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t src = col * 4 + q;
+      const uint32_t u0 = __shfl_sync(0xffffffffu, b0, src);
+      const uint32_t u1 = __shfl_sync(0xffffffffu, b1, src);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        bcol[cc][4 * q + i] = int8_t(uint8_t((u0 >> (8 * i)) & 0xffu));
+        bcol[cc][16 + 4 * q + i] = int8_t(uint8_t((u1 >> (8 * i)) & 0xffu));
+      }
+    }
+  }
+#pragma unroll
+  for (int cc = 0; cc < 2; ++cc) {
+    int s0 = d[cc], s8 = d[2 + cc];
+    for (int k = 0; k < 32; ++k) { s0 += arow0[k] * bcol[cc][k]; s8 += arow8[k] * bcol[cc][k]; }
+    d[cc] = s0; d[2 + cc] = s8;
+  }
+}
+#endif
+
 // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); volatile stops sm_120 fragment hoisting spills.
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
@@ -91,18 +211,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t 
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[0]), "+r"(d[1])
-               : "r"(a[0]), "r"(b0));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[0]), "+r"(d[1])
-               : "r"(a[2]), "r"(b1));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[2]), "+r"(d[3])
-               : "r"(a[1]), "r"(b0));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[2]), "+r"(d[3])
-               : "r"(a[3]), "r"(b1));
+  mma_m16n8k32_s8_emul<true>(d, a, b0, b1);
 #endif
 }
 
@@ -114,35 +223,50 @@ __device__ __forceinline__ void mma_m16n8k32_s8_sat(int32_t (&d)[4], const uint3
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[0]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[2]), "r"(b1));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[3]), "r"(b1));
+  mma_m16n8k32_s8_emul<true>(d, a, b0, b1);
 #endif
 }
 
 // Lanes 0..15 supply row addresses for two 8x8 b16 matrices; every lane receives its MMA fragment pair.
+__device__ __forceinline__ uint32_t ldmatrix_smem_u16(uint32_t addr) {
+  uint16_t v;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(addr));
+  return v;
+}
+
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                : "=r"(r[0]), "=r"(r[1])
                : "r"(addr)
                : "memory");
+#else
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = lane >> 2, colpair = lane & 3u;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const uint32_t ra = __shfl_sync(0xffffffffu, addr, j * 8 + int(row));
+    r[j] = ldmatrix_smem_u16(ra + colpair * 4) | (ldmatrix_smem_u16(ra + colpair * 4 + 2) << 16);
+  }
+#endif
 }
 
 // Lanes 0..31 supply row addresses for four 8x8 b16 matrices (matrix = lane/8, row = lane%8).
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr)
                : "memory");
+#else
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = lane >> 2, colpair = lane & 3u;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t ra = __shfl_sync(0xffffffffu, addr, j * 8 + int(row));
+    r[j] = ldmatrix_smem_u16(ra + colpair * 4) | (ldmatrix_smem_u16(ra + colpair * 4 + 2) << 16);
+  }
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
@@ -150,10 +274,24 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_p
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr)
                : "memory");
+#else
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t col = lane >> 2, pair = lane & 3u;
+  const uint32_t r0 = pair * 2, r1 = r0 + 1;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t a0 = __shfl_sync(0xffffffffu, addr, j * 8 + int(r0));
+    const uint32_t a1 = __shfl_sync(0xffffffffu, addr, j * 8 + int(r1));
+    const uint32_t lo = ldmatrix_smem_u16(a0 + col * 2);
+    const uint32_t hi = ldmatrix_smem_u16(a1 + col * 2);
+    r[j] = lo | (hi << 16);
+  }
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {

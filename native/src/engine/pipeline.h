@@ -105,6 +105,7 @@ struct RenderResult {
   double sample_ms = 0.0;
   double decode_ms = 0.0;
   double restore_ms = 0.0;
+  double mux_ms = 0.0;  // h264/mp4 write-out (write_clip); filled by the app layer
   std::vector<double> step_ms;
   std::size_t peak_bytes = 0;
 };

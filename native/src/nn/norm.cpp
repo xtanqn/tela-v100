@@ -32,7 +32,8 @@ void ada_norm_chunk(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0
   norm::ada_norm_slice(h.data, norm.residual ? norm.residual->y : nullptr,
                        norm.residual ? norm.residual->gate : nullptr, norm.weight, norm.eps,
                        norm.shift, norm.scale, norm.stride, norm.ranges, norm.count, r0, n, h.cols,
-                       norm.center_mean, out.data, c.stream, norm.row_mod);
+                       norm.center_mean, out.data, c.stream, norm.row_mod,
+                       norm.residual ? norm.residual->y_scale : 1.f);
 }
 
 }
@@ -71,16 +72,41 @@ void add_inplace(Ctx& c, Tensor<__nv_bfloat16> dst, Tensor<const __nv_bfloat16> 
   norm::add_inplace(dst.data, src.data, dst.numel(), c.stream);
 }
 
+void add_inplace(Ctx& c, Tensor<__nv_bfloat16> dst, Tensor<const __nv_bfloat16> src, float src_scale) {
+  if (dst.rows != src.rows || dst.cols != src.cols)
+    throw std::invalid_argument("nn::add_inplace: shape mismatch");
+  if (dst.empty() || c.is_measuring()) return;
+  if (src_scale == 1.f) {
+    norm::add_inplace(dst.data, src.data, dst.numel(), c.stream);
+  } else {
+    norm::add_inplace_scaled(dst.data, src.data, dst.numel(), src_scale, c.stream);
+  }
+}
+
 void add_gated(Ctx& c, const Gate& gate, Tensor<const __nv_bfloat16> y) {
   if (gate.h.cols != y.cols || gate.begin < 0 || gate.begin > gate.h.rows ||
       y.rows > gate.h.rows - gate.begin)
     throw std::invalid_argument("nn::add_gated: shape or range mismatch");
   if (y.empty() || c.is_measuring()) return;
   if (gate.is_ranged() && (y.cols % 8) == 0 && gate.begin == 0 && y.rows == gate.h.rows) {
+    if (gate.y_scale != 1.f) {
+      if (gate.row_mod)
+        norm::gate_rows_scaled(gate.h.data, y.data, gate.scale, gate.stride, gate.row_mod, y.rows, y.cols,
+                               gate.y_scale, c.stream);
+      else
+        norm::gate_scaled(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols,
+                          gate.y_scale, c.stream);
+      return;
+    }
     if (gate.row_mod)
       norm::gate_rows(gate.h.data, y.data, gate.scale, gate.stride, gate.row_mod, y.rows, y.cols, c.stream);
     else
       norm::gate(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols, c.stream);
+    return;
+  }
+  if (gate.y_scale != 1.f) {
+    norm::gate_broadcast_scaled(gate.h.row(gate.begin), y.data, gate.scale, y.rows, y.cols, c.stream,
+                                gate.stride, gate.ranges, gate.count, gate.begin, gate.row_mod, gate.y_scale);
     return;
   }
   norm::gate_broadcast(gate.h.row(gate.begin), y.data, gate.scale, y.rows, y.cols, c.stream,

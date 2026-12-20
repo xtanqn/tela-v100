@@ -201,6 +201,31 @@ gate_rows_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float
   }
 }
 
+// Scaled-domain gate: y is in a /16 domain (fp16-scaled GEMM chain); multiply
+// it back by y_scale (16) before the gate product and residual add.
+__global__ void __launch_bounds__(block_threads)
+gate_scaled_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride,
+                   const Range* ranges, int count, int width, float y_scale) {
+  const std::size_t vectors = width / vector_width;
+  const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  for (int r = 0; r < count; ++r) {
+    const Range range = ranges[r];
+    const float* row_gate = gate + std::size_t(range.mod) * stride;
+    for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < std::size_t(range.end) * vectors;
+         i += threads) {
+      const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
+      const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+      const Floats8 g = load_floats(row_gate + (i % vectors) * vector_width);
+      Floats8 result;
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k] * y_scale, g.v[k], a.v[k]);
+      l2::st16<l2::Evict::first>(x + i, pack(result), pol);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(block_threads)
 gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride, const Range* ranges,
             int count, int width) {
@@ -349,6 +374,13 @@ add_inplace_bf16_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __
 }
 
 __global__ void __launch_bounds__(block_threads)
+add_inplace_bf16_scaled_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ src,
+                               std::size_t count, float src_scale) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(src[i]) * src_scale);
+}
+
+__global__ void __launch_bounds__(block_threads)
 add_inplace_bf16_vec2_kernel(__nv_bfloat162* __restrict__ dst, const __nv_bfloat162* __restrict__ src,
                              std::size_t pairs) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
@@ -358,12 +390,96 @@ add_inplace_bf16_vec2_kernel(__nv_bfloat162* __restrict__ dst, const __nv_bfloat
   dst[i] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
 }
 
+template <bool CenterMean, typename OutT>
+__global__ void __launch_bounds__(block_threads)
+ada_norm_f32res_kernel(OutT* __restrict__ out, const float* __restrict__ x,
+                       const __nv_bfloat16* __restrict__ weight, float eps, const float* __restrict__ shift,
+                       const float* __restrict__ scale, int stride, const Range* __restrict__ ranges, int count,
+                       const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int cols,
+                       float out_scale) {
+  const int local = int(blockIdx.x);
+  if (local >= row_count) return;
+  const int row = row_begin + local;
+  const std::size_t mod_off = (row_mod || (ranges && count > 0))
+                                  ? (std::size_t(find_mod(ranges, count, row_mod, row)) * stride)
+                                  : 0;
+  const float* xr = x + std::size_t(row) * cols;
+  OutT* yr = out + std::size_t(local) * cols;
+  __shared__ float shared[block_threads / warp_size];
+
+  float mean = 0.f;
+  if constexpr (CenterMean) {
+    float sum = 0.f;
+    for (int c = threadIdx.x; c < cols; c += block_threads) sum += xr[c];
+    mean = kernels::block_reduce_sum<block_threads>(sum, shared) / float(cols);
+  }
+  float ss = 0.f;
+  for (int c = threadIdx.x; c < cols; c += block_threads) {
+    const float d = xr[c] - mean;
+    ss = fmaf(d, d, ss);
+  }
+  const float inv = rsqrtf(kernels::block_reduce_sum<block_threads>(ss, shared) / float(cols) + eps);
+  const float* row_shift = shift ? (shift + mod_off) : nullptr;
+  const float* row_scale = scale ? (scale + mod_off) : nullptr;
+  for (int c = threadIdx.x; c < cols; c += block_threads) {
+    const float w = weight ? __bfloat162float(weight[c]) : 1.f;
+    const float sh = row_shift ? row_shift[c] : 0.f;
+    const float sc = row_scale ? row_scale[c] : 0.f;
+    const float normed = (xr[c] - mean) * inv * w;
+    const float v = fmaf(normed, 1.f + sc, sh) * out_scale;
+    if constexpr (std::is_same_v<OutT, __half>)
+      yr[c] = __float2half_rn(v);
+    else
+      yr[c] = __float2bfloat16_rn(v);
+  }
+}
+
+template <typename YT>
+__global__ void __launch_bounds__(block_threads)
+gate_add_f32_kernel(float* __restrict__ h, const YT* __restrict__ y, const float* __restrict__ gate,
+                    int stride, const Range* __restrict__ ranges, int count,
+                    const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int cols, float y_scale) {
+  const std::size_t total = std::size_t(rows) * cols;
+  const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = thread; i < total; i += threads) {
+    const int local = int(i / std::size_t(cols));
+    const int c = int(i % std::size_t(cols));
+    const std::size_t mod_off = (row_mod || (ranges && count > 0))
+                                    ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride)
+                                    : 0;
+    const float g = gate ? gate[mod_off + c] : 1.f;
+    float yv;
+    if constexpr (std::is_same_v<YT, __half>)
+      yv = __half2float(y[i]);
+    else
+      yv = __bfloat162float(y[i]);
+    h[i] = fmaf(yv * y_scale, g, h[i]);
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
+swiglu_f16_kernel(const __half* __restrict__ gate_up, __half* __restrict__ out, int rows, int cols,
+                  int out_row_stride, float inv_up_scale) {
+  const std::size_t total = std::size_t(rows) * cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= total) return;
+  const std::size_t row = i / std::size_t(cols);
+  const std::size_t c = i % std::size_t(cols);
+  const __half* r = gate_up + row * std::size_t(2 * cols);
+  const float g = __half2float(r[c]);
+  const float u = __half2float(r[std::size_t(cols) + c]);
+  const float silu = g / (1.f + expf(-g));
+  out[row * std::size_t(out_row_stride) + c] = __float2half_rn(silu * (u * inv_up_scale));
+}
+
 template <bool CenterMean>
 __global__ void __launch_bounds__(block_threads)
 ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const float* __restrict__ res_gate,
                 const __nv_bfloat16* __restrict__ weight, float eps, const float* __restrict__ shift,
                 const float* __restrict__ scale, int stride, const Range* __restrict__ ranges, int count,
-                const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int cols, __nv_bfloat16* out) {
+                const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                float res_y_scale = 1.f) {
   const int local = int(blockIdx.x);
   if (local >= row_count) return;
   const int row = row_begin + local;
@@ -377,7 +493,7 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
     const float* rg = res_gate ? (res_gate + mod_off) : nullptr;
     for (int c = threadIdx.x; c < cols; c += block_threads) {
       const float g = rg ? rg[c] : 1.f;
-      hr[c] = __float2bfloat16_rn(fmaf(__bfloat162float(ry[c]), g, __bfloat162float(hr[c])));
+      hr[c] = __float2bfloat16_rn(fmaf(__bfloat162float(ry[c]) * res_y_scale, g, __bfloat162float(hr[c])));
     }
     __syncthreads();
   }
@@ -413,7 +529,7 @@ ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_
                            const uint4* __restrict__ weight, float eps, const float* __restrict__ shift,
                            const float* __restrict__ scale, int stride, const Range* __restrict__ ranges,
                            int range_count, const std::int32_t* __restrict__ row_mod, int row_begin, int row_count,
-                           int width, uint4* __restrict__ out) {
+                           int width, uint4* __restrict__ out, float res_y_scale = 1.f) {
   constexpr int k_max_norm_vecs = 24;
   const int vectors = width / vector_width, lane = int(threadIdx.x) & 31;
   const int warp = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) >> 5;
@@ -437,7 +553,7 @@ ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_
         const Floats8 yv = unpack(res_y[h_idx]);
         const Floats8 gv = load_floats(res_gate + mod_off + v * vector_width);
 #pragma unroll
-        for (int k = 0; k < vector_width; ++k) a.v[k] = fmaf(yv.v[k], gv.v[k], a.v[k]);
+        for (int k = 0; k < vector_width; ++k) a.v[k] = fmaf(yv.v[k] * res_y_scale, gv.v[k], a.v[k]);
         held[i] = pack(a);
         h[h_idx] = held[i];
         a = unpack(held[i]);
@@ -724,6 +840,28 @@ void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const floa
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void project_kernel_f32(const float* __restrict__ curve, int n, const float* __restrict__ w,
+                                   const float* __restrict__ bias, int outputs, float* __restrict__ out) {
+  const int column = blockIdx.x * blockDim.x + threadIdx.x;
+  if (column >= outputs) return;
+  const float* wr = w + std::size_t(column) * vector_width;
+  const double b = bias[column];
+  for (int row = 0; row < n; ++row) {
+    const float* c = curve + std::size_t(row) * vector_width;
+    double sum = b;
+    for (int k = 0; k < vector_width; ++k) sum = fma(double(c[k]), double(wr[k]), sum);
+    out[std::size_t(row) * outputs + column] = __double2float_rn(sum);
+  }
+}
+
+void project_adaln_f32(const float* curve, int n, const float* w, const float* bias, int outputs, float* out,
+                       cudaStream_t stream) {
+  require_vectors(curve, "curve", vector_width);
+  require_vectors(w, "w", vector_width);
+  project_kernel_f32<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(curve, n, w, bias, outputs, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
               const float* scale, int stride, const Range* ranges, int count, int width, __nv_bfloat16* out,
               cudaStream_t stream) {
@@ -746,6 +884,39 @@ void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int strid
   CUDA_CHECK(cudaGetLastError());
 }
 
+void gate_scaled(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride, const Range* ranges,
+                 int count, int width, float y_scale, cudaStream_t stream) {
+  require_vectors(x, "x", width);
+  require_vectors(y, "y", width);
+  require_vectors(gate, "gate", width);
+  gate_scaled_kernel<<<resident_blocks_cached(gate_scaled_kernel), block_threads, 0, stream>>>(
+      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, ranges, count, width, y_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// Scaled-domain per-row gate (y in a /16 domain, restored by y_scale).
+__global__ void __launch_bounds__(block_threads)
+gate_rows_scaled_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride,
+                        const std::int32_t* __restrict__ row_mod, int rows, int width, float y_scale) {
+  const std::size_t vectors = width / vector_width;
+  const std::size_t total = std::size_t(rows) * vectors;
+  const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  for (std::size_t i = thread; i < total; i += threads) {
+    const int row = int(i / vectors);
+    const std::size_t v = i % vectors;
+    const float* row_gate = gate + std::size_t(row_mod[row]) * stride;
+    const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
+    const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+    const Floats8 g = load_floats(row_gate + v * vector_width);
+    Floats8 result;
+#pragma unroll
+    for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k] * y_scale, g.v[k], a.v[k]);
+    l2::st16<l2::Evict::first>(x + i, pack(result), pol);
+  }
+}
+
 void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride,
                const std::int32_t* row_mod, int rows, int width, cudaStream_t stream) {
   if (rows <= 0) return;
@@ -754,6 +925,17 @@ void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int 
   require_vectors(gate, "gate", width);
   gate_rows_kernel<<<resident_blocks_cached(gate_rows_kernel), block_threads, 0, stream>>>(
       reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, row_mod, rows, width);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gate_rows_scaled(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride,
+                      const std::int32_t* row_mod, int rows, int width, float y_scale, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require_vectors(x, "x", width);
+  require_vectors(y, "y", width);
+  require_vectors(gate, "gate", width);
+  gate_rows_scaled_kernel<<<resident_blocks_cached(gate_rows_scaled_kernel), block_threads, 0, stream>>>(
+      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, row_mod, rows, width, y_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -807,10 +989,18 @@ void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count
   CUDA_CHECK(cudaGetLastError());
 }
 
+void add_inplace_scaled(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, float src_scale,
+                        cudaStream_t stream) {
+  if (count == 0) return;
+  add_inplace_bf16_scaled_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count,
+                                                                                                 src_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* res_gate, const __nv_bfloat16* weight,
                     float eps, const float* shift, const float* scale, int stride, const Range* ranges, int count,
                     int row_begin, int row_count, int cols, bool center_mean, __nv_bfloat16* out, cudaStream_t stream,
-                    const std::int32_t* row_mod) {
+                    const std::int32_t* row_mod, float res_y_scale) {
   if (row_count <= 0 || cols <= 0) return;
   auto aligned16 = [](const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
   const bool fast_vec8 = !center_mean && cols <= 6144 && (cols % vector_width) == 0 && (stride % vector_width) == 0 &&
@@ -823,7 +1013,7 @@ void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* r
       ada_norm_slice_vec8_kernel<true><<<grid, block_threads, 0, stream>>>(
           reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(res_y), res_gate,
           reinterpret_cast<const uint4*>(weight), eps, shift, scale, stride, ranges, count, row_mod, row_begin,
-          row_count, cols, reinterpret_cast<uint4*>(out));
+          row_count, cols, reinterpret_cast<uint4*>(out), res_y_scale);
     } else {
       ada_norm_slice_vec8_kernel<false><<<grid, block_threads, 0, stream>>>(
           reinterpret_cast<uint4*>(h), nullptr, nullptr, reinterpret_cast<const uint4*>(weight), eps, shift, scale,
@@ -831,11 +1021,73 @@ void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* r
     }
   } else if (center_mean) {
     ada_norm_kernel<true><<<row_count, block_threads, 0, stream>>>(
-        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
+        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols,
+        out, res_y_scale);
   } else {
     ada_norm_kernel<false><<<row_count, block_threads, 0, stream>>>(
-        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
+        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols,
+        out, res_y_scale);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ada_norm_f32res(__nv_bfloat16* out, const float* x, const __nv_bfloat16* weight, float eps,
+                     const float* shift, const float* scale, int stride, const Range* ranges, int count,
+                     const std::int32_t* row_mod, int row_begin, int row_count, int cols, bool center_mean,
+                     cudaStream_t stream) {
+  if (row_count <= 0 || cols <= 0) return;
+  if (center_mean)
+    ada_norm_f32res_kernel<true, __nv_bfloat16><<<row_count, block_threads, 0, stream>>>(
+        out, x, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, 1.f);
+  else
+    ada_norm_f32res_kernel<false, __nv_bfloat16><<<row_count, block_threads, 0, stream>>>(
+        out, x, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, 1.f);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ada_norm_f32res_f16(__half* out, const float* x, const __nv_bfloat16* weight, float eps,
+                         const float* shift, const float* scale, int stride, const Range* ranges, int count,
+                         const std::int32_t* row_mod, int row_begin, int row_count, int cols, bool center_mean,
+                         float out_scale, cudaStream_t stream) {
+  if (row_count <= 0 || cols <= 0) return;
+  if (center_mean)
+    ada_norm_f32res_kernel<true, __half><<<row_count, block_threads, 0, stream>>>(
+        out, x, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out_scale);
+  else
+    ada_norm_f32res_kernel<false, __half><<<row_count, block_threads, 0, stream>>>(
+        out, x, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gate_add_f32(float* h, const __nv_bfloat16* y, const float* gate, int stride, const Range* ranges, int count,
+                  const std::int32_t* row_mod, int row_begin, int rows, int cols, float y_scale,
+                  cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const int blocks = int(std::min<std::size_t>(4096, std::max<std::size_t>(1, (total + block_threads - 1) / block_threads)));
+  gate_add_f32_kernel<__nv_bfloat16><<<blocks, block_threads, 0, stream>>>(h, y, gate, stride, ranges, count, row_mod,
+                                                                           row_begin, rows, cols, y_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gate_add_f32_f16(float* h, const __half* y, const float* gate, int stride, const Range* ranges, int count,
+                      const std::int32_t* row_mod, int row_begin, int rows, int cols, float y_scale,
+                      cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const int blocks = int(std::min<std::size_t>(4096, std::max<std::size_t>(1, (total + block_threads - 1) / block_threads)));
+  gate_add_f32_kernel<__half><<<blocks, block_threads, 0, stream>>>(h, y, gate, stride, ranges, count, row_mod,
+                                                                    row_begin, rows, cols, y_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu_f16(const __half* gate_up, __half* out, int rows, int cols, int out_row_stride, float up_scale,
+                cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  const int stride = out_row_stride > 0 ? out_row_stride : cols;
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  swiglu_f16_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(gate_up, out, rows, cols, stride,
+                                                                                   1.f / up_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -849,6 +1101,23 @@ void layer_ada_broadcast(const __nv_bfloat16* x, const __nv_bfloat16* weight, fl
                          const float* scale, int rows, int cols, __nv_bfloat16* out, cudaStream_t stream) {
   ada_norm_slice(const_cast<__nv_bfloat16*>(x), nullptr, nullptr, weight, eps, shift, scale, 0, nullptr, 0, 0, rows,
                  cols, true, out, stream);
+}
+
+// Scaled-domain broadcast gate (y in a /16 domain, restored by y_scale).
+__global__ void __launch_bounds__(block_threads)
+gate_broadcast_scaled_kernel(__nv_bfloat16* __restrict__ h, const __nv_bfloat16* __restrict__ y,
+                             const float* __restrict__ scale, int stride, const Range* __restrict__ ranges,
+                             int count, const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int cols,
+                             float y_scale) {
+  const std::size_t total = std::size_t(rows) * cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= total) return;
+  const int local = int(i / std::size_t(cols));
+  const int c = int(i % std::size_t(cols));
+  const std::size_t mod_off =
+      (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride) : 0;
+  const float g = scale ? scale[mod_off + c] : 1.f;
+  h[i] = __float2bfloat16_rn(fmaf(__bfloat162float(y[i]) * y_scale, g, __bfloat162float(h[i])));
 }
 
 void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale, int rows, int cols,
@@ -871,6 +1140,16 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
     gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
         h, y, scale, stride, ranges, count, row_mod, row_begin, rows, cols);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gate_broadcast_scaled(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale, int rows, int cols,
+                           cudaStream_t stream, int stride, const Range* ranges, int count, int row_begin,
+                           const std::int32_t* row_mod, float y_scale) {
+  if (rows <= 0 || cols <= 0) return;
+  const std::size_t total = std::size_t(rows) * cols;
+  gate_broadcast_scaled_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
+      h, y, scale, stride, ranges, count, row_mod, row_begin, rows, cols, y_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 

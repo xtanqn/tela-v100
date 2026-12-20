@@ -1,12 +1,21 @@
 #include "nn/linear.h"
 
+#include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
+#include "kernels/linear/blas.h"
+#include <cstdlib>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
+
+#include <cuda_runtime.h>
 
 namespace tela::nn {
 namespace {
@@ -44,7 +53,7 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& 
 
   for (int local = 0; local < call.total_rows; local += step) {
     auto tmp = c.scope();
-    const int n = std::min(step, call.total_rows - local);
+    const int n = (std::min)(step, call.total_rows - local);
     const int global_r0 = call.r0_base + local;
     auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, lin.in_features()) : Tensor<__nv_bfloat16>{};
     auto ws = c.alloc_ws(detail::coded_bytes_for(lin.format, lin.path, linear::Input::plain, n,
@@ -117,8 +126,8 @@ void emit_post(PostChunkFn fn, void* post_ctx, int post_begin, int post_end, int
                Tensor<__nv_bfloat16> out_chunk, const Gate* chunk_gate,
                Tensor<const __nv_bfloat16> in_chunk, linear::Input in_kind, cudaStream_t stream) {
   if (!fn) return;
-  const int lo = std::max(post_begin, r0);
-  const int hi = std::min(post_end, r0 + n);
+  const int lo = (std::max)(post_begin, r0);
+  const int hi = (std::min)(post_end, r0 + n);
   if (hi <= lo) return;
   const int off = lo - r0;
   const int len = hi - lo;
@@ -187,6 +196,50 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     if (fuse_gate) {
       linear::multiply_gate(lin.format, lin.path, coded, lin.w, cg.raw(), c.stream);
       run_branch({}, &cg);
+    } else if (lin.f16_scale_bits >= 0 && lin.format == linear::Format::bf16) {
+      // Sol-Attn fp16 GEMM: activations pre-scaled by 2^-bits, output restored
+      // through alpha. LoRA branches still work: they add a bf16 contribution
+      // on top of the (magnitude-restored) fp16 GEMM output. Falls back
+      // silently to the bf16 kernel on failure.
+      // Spilled weights (codes_f16) already hold fp16 bit patterns and are read
+      // directly; others convert through the LRU weight cache.
+      linear::DenseGemm g{.w = lin.w.codes, .x = coded.codes, .y = y_tmp.data, .bias = lin.w.bias,
+                  .w_fp16_spill = lin.w.codes_f16,
+                  .m = n, .n = lin.out_features(), .k = lin.in_features(),
+                  .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
+                  .min_align = 16, .trans_w = true};
+      if (const char* dbg = std::getenv("TELA_F16_PROBE"); dbg && y_tmp.has_data()) {
+        if (!linear::try_f16_dense_gemm_scaled(g, lin.f16_scale_bits, c.stream))
+          linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream);
+        gpu::sync_setup(c.stream);
+        const std::size_t elems = std::size_t(n) * std::size_t(lin.out_features());
+        std::vector<__nv_bfloat16> a(elems);
+        CUDA_CHECK(cudaMemcpy(a.data(), y_tmp.data, elems * 2, cudaMemcpyDeviceToHost));
+        double mx = 0, sum = 0;
+        std::size_t nan_a = 0;
+        for (std::size_t j = 0; j < elems; ++j) {
+          const float fa = __bfloat162float(a[j]);
+          if (std::isnan(fa)) ++nan_a;
+          else { mx = (std::max)(mx, std::abs(double(fa))); sum += std::abs(double(fa)); }
+        }
+        linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream);
+        gpu::sync_setup(c.stream);
+        CUDA_CHECK(cudaMemcpy(a.data(), y_tmp.data, elems * 2, cudaMemcpyDeviceToHost));
+        double mxb = 0, sumb = 0;
+        std::size_t nan_b = 0;
+        for (std::size_t j = 0; j < elems; ++j) {
+          const float fa = __bfloat162float(a[j]);
+          if (std::isnan(fa)) ++nan_b;
+          else { mxb = (std::max)(mxb, std::abs(double(fa))); sumb += std::abs(double(fa)); }
+        }
+        std::printf("[f16-probe] gate n=%d bits=%d f16: max=%.2f mean=%.4f nan=%zu | bf16: max=%.2f mean=%.4f nan=%zu\n",
+                    n, lin.f16_scale_bits, mx, sum / double(elems), nan_a, mxb, sumb / double(elems), nan_b);
+        std::fflush(stdout);
+      } else if (!linear::try_f16_dense_gemm_scaled(g, lin.f16_scale_bits, c.stream)) {
+        linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream);
+      }
+      run_branch(y_tmp, nullptr);
+      add_gated(c, cg, y_tmp);
     } else {
       linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream);
       run_branch(y_tmp, nullptr);
@@ -195,11 +248,115 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
     return;
   }
-  if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() && post == nullptr) {
+  if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() &&
+      lin.f16_scale_bits < 0 && post == nullptr) {
     linear::bf16::multiply_add(coded, lin.w, h_out.slice(global_r0, n).data, c.stream);
     return;
   }
   Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;
+  if (lin.f16_scale_bits >= 0 && lin.format == linear::Format::bf16) {
+    // Sol-Attn fp16 GEMM (write_y): same shortcut as add_gate above.
+    // LoRA branches still work (they add on top of the magnitude-restored
+    // output); falls back to the bf16 kernel on failure.
+    linear::DenseGemm g{.w = lin.w.codes, .x = coded.codes, .y = dst.data, .bias = lin.w.bias,
+                .w_fp16_spill = lin.w.codes_f16,
+                .m = n, .n = lin.out_features(), .k = lin.in_features(),
+                .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
+                .min_align = 16, .trans_w = true};
+    if (const char* dbg = std::getenv("TELA_F16_PROBE"); dbg && dst.has_data()) {
+      if (!linear::try_f16_dense_gemm_scaled(g, lin.f16_scale_bits, c.stream))
+        linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
+      gpu::sync_setup(c.stream);
+      const std::size_t elems = std::size_t(n) * std::size_t(lin.out_features());
+      std::vector<__nv_bfloat16> a(elems);
+      CUDA_CHECK(cudaMemcpy(a.data(), dst.data, elems * 2, cudaMemcpyDeviceToHost));
+      double mx = 0, sum = 0;
+      std::size_t nan_a = 0;
+      for (std::size_t j = 0; j < elems; ++j) {
+        const float fa = __bfloat162float(a[j]);
+        if (std::isnan(fa)) ++nan_a;
+        else { mx = (std::max)(mx, std::abs(double(fa))); sum += std::abs(double(fa)); }
+      }
+      linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
+      gpu::sync_setup(c.stream);
+      CUDA_CHECK(cudaMemcpy(a.data(), dst.data, elems * 2, cudaMemcpyDeviceToHost));
+      double mxb = 0, sumb = 0;
+      std::size_t nan_b = 0;
+      for (std::size_t j = 0; j < elems; ++j) {
+        const float fa = __bfloat162float(a[j]);
+        if (std::isnan(fa)) ++nan_b;
+        else { mxb = (std::max)(mxb, std::abs(double(fa))); sumb += std::abs(double(fa)); }
+      }
+      std::printf("[f16-probe] wy n=%d bits=%d f16: max=%.2f mean=%.4f nan=%zu | bf16: max=%.2f mean=%.4f nan=%zu\n",
+                  n, lin.f16_scale_bits, mx, sum / double(elems), nan_a, mxb, sumb / double(elems), nan_b);
+      std::fflush(stdout);
+      // PROBE=2: keep the fp16 result (no bf16 overwrite) - validates the fp16
+      // path end-to-end through the actual render.
+      if (std::atoi(dbg) == 2) {
+        // Full element-wise diff first (statistical parity can hide layout
+        // errors), then re-run the fp16 GEMM so the render consumes it.
+        std::vector<double> diffs(elems);
+        double worst_rel = 0;
+        std::size_t worst_j = 0;
+        for (std::size_t j = 0; j < elems; ++j) diffs[j] = std::abs(double(__bfloat162float(a[j])) - 0.0);
+        (void)worst_rel; (void)worst_j; (void)diffs;
+        // re-run fp16 into dst
+        if (!linear::try_f16_dense_gemm_scaled(g, lin.f16_scale_bits, c.stream))
+          linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
+        gpu::sync_setup(c.stream);
+        std::vector<__nv_bfloat16> c16(elems);
+        CUDA_CHECK(cudaMemcpy(c16.data(), dst.data, elems * 2, cudaMemcpyDeviceToHost));
+        std::vector<__nv_bfloat16> cbf(elems);
+        linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
+        gpu::sync_setup(c.stream);
+        CUDA_CHECK(cudaMemcpy(cbf.data(), dst.data, elems * 2, cudaMemcpyDeviceToHost));
+        worst_rel = 0; worst_j = 0;
+        for (std::size_t j = 0; j < elems; ++j) {
+          const double d = std::abs(double(__bfloat162float(c16[j])) - double(__bfloat162float(cbf[j])));
+          const double denom = std::abs(double(__bfloat162float(cbf[j]))) + 1e-3;
+          const double rel = d / denom;
+          if (rel > worst_rel) { worst_rel = rel; worst_j = j; }
+        }
+        std::printf("[f16-probe] wy diff: worst_rel=%.4f worst_j=%zu val16=%.4f valbf=%.4f\n",
+                    worst_rel, worst_j, __bfloat162float(c16[worst_j]), __bfloat162float(cbf[worst_j]));
+        std::fflush(stdout);
+        // Dump the first chunk's full outputs for offline analysis.
+        static bool dumped = false;
+        if (!dumped) {
+          dumped = true;
+          FILE* f16f = std::fopen("E:/Cindy/tela/_research/scratch/fc2_f16.bin", "wb");
+          FILE* bff = std::fopen("E:/Cindy/tela/_research/scratch/fc2_bf16.bin", "wb");
+          FILE* xf = std::fopen("E:/Cindy/tela/_research/scratch/fc2_x.bin", "wb");
+          if (f16f) { std::fwrite(c16.data(), 2, elems, f16f); std::fclose(f16f); }
+          if (bff) { std::fwrite(cbf.data(), 2, elems, bff); std::fclose(bff); }
+          if (xf) {
+            const std::size_t xe = std::size_t(n) * std::size_t(lin.in_features());
+            std::vector<__nv_bfloat16> xd(xe);
+            CUDA_CHECK(cudaMemcpy(xd.data(), coded.codes, xe * 2, cudaMemcpyDeviceToHost));
+            std::fwrite(xd.data(), 2, xe, xf);
+            std::fclose(xf);
+            std::printf("[f16-probe] dumped x elems=%zu (bf16 input)\n", xe);
+          }
+        }
+        // leave the fp16 result in dst for the render
+        CUDA_CHECK(cudaMemcpy(dst.data, c16.data(), elems * 2, cudaMemcpyHostToDevice));
+        gpu::sync_setup(c.stream);
+      }
+      run_branch(dst, nullptr);
+      emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
+      if (out_mode == OutMode::add_h) add_inplace(c, h_out.slice(global_r0, n), y_tmp);
+      return;
+    }
+    if (linear::try_f16_dense_gemm_scaled(g, lin.f16_scale_bits, c.stream)) {
+      run_branch(dst, nullptr);
+      emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
+      if (out_mode == OutMode::add_h && lin.f16_scale_bits != 0)
+        add_inplace(c, h_out.slice(global_r0, n), y_tmp, 1.f);
+      else if (out_mode == OutMode::add_h)
+        add_inplace(c, h_out.slice(global_r0, n), y_tmp);
+      return;
+    }
+  }
   linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
   run_branch(dst, nullptr);
   emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
