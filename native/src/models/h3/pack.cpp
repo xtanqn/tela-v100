@@ -699,6 +699,18 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     }
   }
   stamp_mask_bridges(r, e, g, eff_audio);
+  if (const char* nf = std::getenv("TELA_NOISE_FILE")) {
+    FILE* f = std::fopen(nf, "rb");
+    if (!f) fail(std::string("pack: cannot open TELA_NOISE_FILE ") + nf);
+    auto read_vec = [&](std::vector<float>& v, const char* what) {
+      if (v.empty()) return;
+      if (std::fread(v.data(), sizeof(float), v.size(), f) != v.size())
+        fail(std::string("pack: short read in TELA_NOISE_FILE at ") + what);
+    };
+    read_vec(r.noise_video, "video");
+    read_vec(r.noise_audio, "audio");
+    std::fclose(f);
+  }
   if (settings.resume_step > 0) {
     if (settings.resume_step >= int(settings.knots.size()) - 1)
       fail("pack: resume_step " + std::to_string(settings.resume_step) + " must be < total steps " +

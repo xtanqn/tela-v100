@@ -423,12 +423,18 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
                          const_cast<__nv_bfloat16*>(args.qkv), stream);
     resources.cache->release_load(at.block, stream, at.block + 1 < depth);
   }
-  attn::Plan plan = is_dense_step(settings, at)
+  // Sol runs its own route inside attend(), so it takes the dense plan even when
+  // Spark is enabled: there is no reblock permutation for it to consume.
+  const bool sol = args.path == attn::Path::sol;
+  attn::Plan plan = (sol || is_dense_step(settings, at))
                         ? dense::make(at, args, state)
                         : spark::make(settings, at, rows, args, resources.reblock_cache.get(),
                                       static_cast<char*>(state) + dense_state_bytes(*at.layout, args.heads), scratch,
                                       stream);
   plan.rows = rows;
+  // Sol's sparsity: tau raises the route threshold (higher tau = sparser).
+  // Defaults to 0.75 in SolRoute; --spark-tau overrides it for the Sol path too.
+  if (sol && settings.tau > 0.f && settings.tau != 1.f) plan.sol.tau = settings.tau;
   return plan;
 }
 

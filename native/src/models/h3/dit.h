@@ -169,6 +169,10 @@ struct Weights {
   const float* curve_table = nullptr;
   const float* inv_freq = nullptr;
   const __nv_bfloat16* head_norm = nullptr;
+  const float* head_norm_f32 = nullptr;
+  const float* head_adaln_f32 = nullptr;
+  const float* head_video_w_f32 = nullptr;
+  const float* head_audio_w_f32 = nullptr;
   bool has_audio = true;
   bool adaln_unpruned = false;
   StepHead head;
@@ -239,12 +243,24 @@ struct Buffers {
   float *zeros = nullptr, *ones = nullptr, *dial_shift = nullptr;
 
   __nv_bfloat16* h = nullptr;
+  // Optional float32 residual stream (TELA_DIT_F32RES=1) for bf16 DiT compute.
+  float* h32 = nullptr;
   float *video_rows = nullptr, *audio_rows = nullptr;
   __nv_bfloat16 *attn = nullptr, *y = nullptr;
   float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
+  // On-demand FP8 -> FP16/BF16 materialization target for one DiT block
+  // (4 linears). Only allocated when Model::fp8_blocks is active.
+  std::byte* fp8_dequant = nullptr;
+  std::size_t fp8_dequant_bytes = 0;
+  // Runtime fold scratch for FP8 base weights with :fold LoRA (deferred from load).
+  std::byte* fp8_fold_values = nullptr;
+  std::byte* fp8_fold_factors = nullptr;
+  std::byte* fp8_fold_ws = nullptr;
+  std::size_t fp8_fold_values_bytes = 0;
+  std::size_t fp8_fold_factors_bytes = 0;
   void *refiner_stage = nullptr, *block_hdr_stage = nullptr;
   std::size_t refiner_stage_bytes = 0;
   std::size_t attn_scratch_bytes = 0;
@@ -299,6 +315,13 @@ struct Model {
   Buffers buffers;
   plan::Resources plan;
   Weights weights;
+  // Auto-detected FP8 checkpoint path: block linears stay 1-byte FP8 in the
+  // heap/ring and are materialized to FP16 (or BF16 on generic paths) per block.
+  bool fp8_blocks = false;
+  // Host-resident :fold LoRA factors for block linears when fp8_blocks is on;
+  // folded during per-block FP8 -> FP16 materialization instead of requantizing
+  // the folded weights back to FP8.
+  std::vector<lora::HostFactors> fp8_fold;
   std::size_t vram_budget = 0;
   bool is_oneshot = false;
   int resident_blocks = block_count;
@@ -334,6 +357,11 @@ struct H3Linears {
   const lora::Linear& condition() const noexcept { return all[condition_idx]; }
   std::span<const lora::Linear> head_io() const noexcept { return {all.data() + head_io_begin, head_io_count}; }
 };
+
+// Max per-block FP16 scratch needed to materialize the 4 FP8 block linears.
+std::size_t fp8_block_dequant_bytes(const Weights& w) noexcept;
+std::size_t fp8_fold_values_bytes(const Weights& w) noexcept;
+std::size_t fp8_fold_factors_bytes(const Model& model) noexcept;
 
 H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1);
 H3Linears linears_for(const Safetensors& ckpt);

@@ -17,12 +17,14 @@ enum class Path : std::uint8_t {
   mma_fp8,
   mma_int8,
   mma_fp4,
+  sol,
 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {
     {"mma_int8_f16", Path::mma_int8_f16},
     {"mma_fp8", Path::mma_fp8},
     {"mma_int8", Path::mma_int8},
-    {"mma_fp4", Path::mma_fp4}};
+    {"mma_fp4", Path::mma_fp4},
+    {"sol", Path::sol}};
 
 enum class Keys : std::uint8_t {
   all,
@@ -41,6 +43,17 @@ struct Rows {
   Reuse reuse = Reuse::none;
 };
 
+// Sol-Attn routing knobs. The route runs inside attend() on the sm_70 kernels,
+// so the caller only supplies the tuning parameters and scratch.
+struct SolRoute {
+  float tau = 0.75f;
+  int neighbor = 1;
+  int sink_block_begin = 0, sink_block_end = 0;
+  int sink_tokens = 1024;
+  int topk_k = 32;
+  bool dense = false;  // full attention (dense block or outside sparse sampling window)
+};
+
 struct Plan {
   Keys keys = Keys::all;
   const std::int32_t* order = nullptr;
@@ -52,6 +65,7 @@ struct Plan {
   std::int32_t* tile_offsets = nullptr;
   std::int32_t* tile_keys = nullptr;
   Rows rows;
+  SolRoute sol;
 };
 
 struct Device {
@@ -77,10 +91,22 @@ struct Args {
   const __nv_bfloat16* v = nullptr;
   long long q_row_stride = 0, kv_row_stride = 0;
   int kv_rows = 0;
+  // FP16Safe path: qkv is already fp16 (no bf16 round-trip) and out is written
+  // as fp16 instead of bf16.
+  bool qkv_fp16 = false;
+  bool out_fp16 = false;
 };
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
+
+// True when the build has the sm_70 Sol-Attn kernels linked in (TELA_SOLATTN).
+bool sol_available() noexcept;
+
+// Workspace the Sol path needs for prep + route + sparse kernel.
+std::size_t sol_workspace_bytes(int rows, int heads);
+
+void attend_sol_dispatch(const Args& args, const Plan& plan, cudaStream_t stream);
 
 }

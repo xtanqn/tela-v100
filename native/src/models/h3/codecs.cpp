@@ -156,6 +156,7 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
     case vae::DecodePrecision::int8: return "int8";
     case vae::DecodePrecision::int8_bf16: return "int8:bf16";
     case vae::DecodePrecision::int4: return "w4a4";
+    case vae::DecodePrecision::bf16: return "bf16";
     case vae::DecodePrecision::fp16: return "fp16";
   }
   return "int8";
@@ -429,8 +430,13 @@ struct Codecs::Impl {
 
   std::unique_ptr<vae::Encoder> load_video_enc(std::size_t budget) const {
     check_file(paths.video_vae, "video VAE encoder");
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    const bool enc_int8 = paths.is_vae_encode_int8 && (major > 7 || (major == 7 && minor >= 5));
     auto loaded = vae::Encoder::load(
-        paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
+        paths.video_vae, enc_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
     loaded->set_vram_budget(budget);
     return loaded;
   }
@@ -1404,8 +1410,15 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                  : vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
+      int dec_layers = 36;
+      if (!impl_->paths.video_vae_decode.empty()) {
+        std::error_code ec;
+        if (fs::exists(impl_->paths.video_vae_decode, ec) && !ec) {
+          try { dec_layers = vae::Decoder::checkpoint_layers(impl_->paths.video_vae_decode); } catch (...) {}
+        }
+      }
       need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
-                                         impl_->vram_budget.load(std::memory_order_acquire));
+                                         impl_->vram_budget.load(std::memory_order_acquire), dec_layers);
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
@@ -1451,7 +1464,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
     log("decode", "video_vae: " + out.vae_label);
     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
-    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.frame_count = dec_vid.output_frames_for(request.video_t);
     out.width = request.video_w * 16;
     out.height = request.video_h * 16;
     out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,

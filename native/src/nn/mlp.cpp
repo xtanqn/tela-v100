@@ -1,12 +1,20 @@
 #include "nn/mlp.h"
 
+#include "core/check.h"
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
 #include "lora/lora.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
+
+#include <cuda_runtime.h>
 
 namespace tela::nn {
 namespace {
@@ -113,7 +121,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       (out_mode == detail::OutMode::add_gate) && linear::is_quantized(fc2.format) && gate_out->is_ranged();
   const bool fuse_fc2_add_h =
       (out_mode == detail::OutMode::add_h) && (fc2.format == linear::Format::bf16) && !fc2.has_branch() &&
-      hooks.post_fc2 == nullptr;
+      fc2.f16_scale_bits < 0 && hooks.post_fc2 == nullptr;
   const bool need_y_tmp =
       (out_mode == detail::OutMode::add_h && !fuse_fc2_add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
 
@@ -229,7 +237,87 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                                                             : k_off_post_input;
         perf::state().record_fusion("swiglu_quant", false, sq_reason);
       }
-      linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+      if (fc1.f16_scale_bits >= 0 && fc1.format == linear::Format::bf16) {
+        // Sol-Attn fp16 GEMM on fc1: spilled weights (codes_f16) hold fp16 bit
+        // patterns and are read directly; others convert through the LRU cache.
+        // LoRA branches still work (added on top of the restored output).
+        linear::DenseGemm g{.w = fc1.w.codes, .x = fc1_in.coded.codes, .y = fc1_out.data, .bias = fc1.w.bias,
+                    .w_fp16_spill = fc1.w.codes_f16,
+                    .m = n, .n = fc1.out_features(), .k = fc1.in_features(),
+                    .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
+                    .min_align = 16, .trans_w = true};
+        if (const char* dbg = std::getenv("TELA_F16_PROBE"); dbg && fc1_out.has_data()) {
+          // Diagnostic: run the fp16 GEMM, dump stats; then re-run bf16 into
+          // the same buffer, dump stats. Sequential use of fc1_out - no extra
+          // arena memory. PROBE=2 keeps the fp16 result for the render.
+          static int call_no = 0;
+          const int my_call = call_no++;
+          // Only fully probe the first few calls and a window after step
+          // transitions; beyond that just count calls.
+          const bool full = my_call < 12;
+          const std::size_t elems = std::size_t(n) * std::size_t(fc1.out_features());
+          std::vector<__nv_bfloat16> a(elems);
+          if (!linear::try_f16_dense_gemm_scaled(g, fc1.f16_scale_bits, c.stream))
+            linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+          gpu::sync_setup(c.stream);
+          CUDA_CHECK(cudaMemcpy(a.data(), fc1_out.data, elems * 2, cudaMemcpyDeviceToHost));
+          double mx = 0, sum = 0;
+          std::size_t nan_a = 0;
+          for (std::size_t j = 0; j < elems; ++j) {
+            const float fa = __bfloat162float(a[j]);
+            if (std::isnan(fa)) ++nan_a;
+            else { mx = (std::max)(mx, std::abs(double(fa))); sum += std::abs(double(fa)); }
+          }
+          std::vector<__nv_bfloat16> c16 = a;
+          linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+          gpu::sync_setup(c.stream);
+          CUDA_CHECK(cudaMemcpy(a.data(), fc1_out.data, elems * 2, cudaMemcpyDeviceToHost));
+          double mxb = 0, sumb = 0;
+          std::size_t nan_b = 0;
+          for (std::size_t j = 0; j < elems; ++j) {
+            const float fa = __bfloat162float(a[j]);
+            if (std::isnan(fa)) ++nan_b;
+            else { mxb = (std::max)(mxb, std::abs(double(fa))); sumb += std::abs(double(fa)); }
+          }
+          std::printf("[f16-probe] fc1 call=%d n=%d f16: max=%.2f mean=%.4f nan=%zu | bf16: max=%.2f mean=%.4f nan=%zu\n",
+                      my_call, n, mx, sum / double(elems), nan_a, mxb, sumb / double(elems), nan_b);
+          std::fflush(stdout);
+          static bool dumped = false;
+          if (!dumped) {
+            dumped = true;
+            FILE* ff = std::fopen("E:/Cindy/tela/_research/scratch/fc1_f16.bin", "wb");
+            FILE* bf = std::fopen("E:/Cindy/tela/_research/scratch/fc1_bf16.bin", "wb");
+            FILE* xf = std::fopen("E:/Cindy/tela/_research/scratch/fc1_x.bin", "wb");
+            if (ff) { std::fwrite(c16.data(), 2, elems, ff); std::fclose(ff); }
+            if (bf) { std::fwrite(a.data(), 2, elems, bf); std::fclose(bf); }
+            if (xf) {
+              const std::size_t xe = std::size_t(n) * std::size_t(fc1.in_features());
+              std::vector<__nv_bfloat16> xd(xe);
+              CUDA_CHECK(cudaMemcpy(xd.data(), fc1_in.coded.codes, xe * 2, cudaMemcpyDeviceToHost));
+              std::fwrite(xd.data(), 2, xe, xf);
+              std::fclose(xf);
+            }
+          }
+          if (std::atoi(dbg) != 2) {
+            (void)full; (void)my_call;
+            // keep bf16 result for the render
+          } else {
+            CUDA_CHECK(cudaMemcpy(fc1_out.data, c16.data(), elems * 2, cudaMemcpyHostToDevice));
+            gpu::sync_setup(c.stream);
+            // Verify the restore landed intact: read back and compare.
+            std::vector<__nv_bfloat16> rb(elems);
+            CUDA_CHECK(cudaMemcpy(rb.data(), fc1_out.data, elems * 2, cudaMemcpyDeviceToHost));
+            std::size_t bad = 0;
+            for (std::size_t j = 0; j < elems; ++j) if (rb[j] != c16[j]) ++bad;
+            std::printf("[f16-probe] fc1 restore verify: mismatch=%zu/%zu\n", bad, elems);
+            std::fflush(stdout);
+          }
+        } else if (!linear::try_f16_dense_gemm_scaled(g, fc1.f16_scale_bits, c.stream)) {
+          linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+        }
+      } else {
+        linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
+      }
       const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&
                               lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
                                                       act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
@@ -252,8 +340,16 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       }
       if (c.tap.active() && fc2_in_kind == linear::Input::plain)
         c.tap.emit(hooks.tap_fc1_slot + 1, fc2_plain, chunk_r0, c.stream);
-      fc2_in = linear::quantize(fc2.format, fc2.path, fc2_in_kind, fc2_plain.data, n,
-                                fc2.in_features(), fc2_ws.data, c.stream, &fc2.w);
+      if (mlp.swiglu_up_scale != 1.f && fc2_in_kind == linear::Input::swiglu && fc2.format == linear::Format::bf16) {
+        // Scaled-domain fp16 chain: materialize swiglu with the up branch
+        // divided by the domain factor, so the fc2 input lives in /16 and the
+        // fc2 fp16 output stays inside fp16's range.
+        fc2_in = linear::bf16::quantize_scaled(fc2_in_kind, fc2_plain.data, n, fc2.in_features(), fc2_ws.data,
+                                               c.stream, mlp.swiglu_up_scale);
+      } else {
+        fc2_in = linear::quantize(fc2.format, fc2.path, fc2_in_kind, fc2_plain.data, n,
+                                  fc2.in_features(), fc2_ws.data, c.stream, &fc2.w);
+      }
     }
 
     detail::finish_linear_out(fc2, c, out_mode, fc2_in, fc2_plain, fc2_in_kind, fc2_br_ws, y_out,

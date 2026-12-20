@@ -29,6 +29,10 @@ struct Mlp {
   int chunk_rows = 4096;
   int fused_chunk_rows = 0;
   bool swiglu_quant = true;
+  // Scaled-domain fp16 chain (Sol-Attn): when > 1, the swiglu materialization
+  // divides the up branch by this factor and the fc2 output lives in a
+  // /up_scale domain (unscaled by the caller's Gate::y_scale).
+  float swiglu_up_scale = 1.f;
 
   Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x,
                                    const MlpHooks& hooks = {}) const {

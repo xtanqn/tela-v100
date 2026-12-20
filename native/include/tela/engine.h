@@ -86,6 +86,7 @@ typedef struct {
   size_t latent_floats;
   int is_cache_hit;       // encode was skipped: the same encoder inputs, size and encoders as an earlier render
   double encode_ms, pack_ms, sample_ms, decode_ms, restore_ms;
+  double mux_ms;          // h264/mp4 write-out time (write_clip); 0 until first render
   const double* step_ms;  // [steps]
   int steps;
   size_t peak_bytes;

@@ -5,8 +5,6 @@
 #include "kernels/common/l2.cuh"
 
 #include <cstddef>
-#include <stdexcept>
-#include <string>
 
 namespace tela::vae {
 namespace {
@@ -105,7 +103,6 @@ __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict
   }
 }
 
-template <bool Quant>
 __global__ void __launch_bounds__(256)
 embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
                              StaticWeights sw, __half* __restrict__ x_out, std::int8_t* __restrict__ q_codes,
@@ -128,10 +125,8 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, b
       for (int c = 0; c < k_latent_channels; ++c) acc = fmaf(tok24[c], sw.x_emb_w[std::size_t(c) * k_dec_dim + ch], acc);
       const __half h = __float2half_rn(acc);
       x_row[ch] = h;
-      if constexpr (Quant) {
-        v[j] = __half2float(h);
-        ss += v[j] * v[j];
-      }
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
     }
   } else if (local_r < num_patches + k_dec_reg_tokens) {
     const float* rt = sw.reg_tokens + std::size_t(local_r - num_patches) * k_dec_dim;
@@ -140,79 +135,127 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, b
       const int ch = warp * 256 + lane + 32 * j;
       const __half h = __float2half_rn(rt[ch]);
       x_row[ch] = h;
-      if constexpr (Quant) {
-        v[j] = __half2float(h);
-        ss += v[j] * v[j];
-      }
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
     }
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       x_row[warp * 256 + lane + 32 * j] = __float2half_rn(0.f);
-      if constexpr (Quant) v[j] = 0.f;
+      v[j] = 0.f;
     }
   }
 
-  if constexpr (Quant) {
-    __shared__ float wbuf_ss[8], wbuf_peak[8];
-    rms_norm_rotate_quantize(v, ss, sw.norm1, q_codes + std::size_t(row) * k_dec_dim, q_scale + row, wbuf_ss, wbuf_peak);
+  __shared__ float wbuf_ss[8], wbuf_peak[8];
+  rms_norm_rotate_quantize(v, ss, sw.norm1, q_codes + std::size_t(row) * k_dec_dim, q_scale + row, wbuf_ss, wbuf_peak);
+}
+
+// bf16 variant: same embedding, RMSNorm output written as bf16 (no ConvRot, no int8 quantization)
+__global__ void __launch_bounds__(256)
+embed_and_norm0_bf16_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
+                            StaticWeights sw, __half* __restrict__ x_out, __nv_bfloat16* __restrict__ out_bf16) {
+  const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
+  const int row = blockIdx.x, b = row / rows_per_tile, local_r = row % rows_per_tile;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+
+  __shared__ float tok24[k_latent_channels];
+  load_latent_tok24(z, b, local_r, num_patches, apply_post_quant, sw, tok24);
+
+  float v[8], ss = 0.f;
+  __half* x_row = x_out + std::size_t(row) * k_dec_dim;
+  if (local_r < num_patches) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int ch = warp * 256 + lane + 32 * j;
+      float acc = sw.x_emb_b[ch];
+#pragma unroll
+      for (int c = 0; c < k_latent_channels; ++c) acc = fmaf(tok24[c], sw.x_emb_w[std::size_t(c) * k_dec_dim + ch], acc);
+      const __half h = __float2half_rn(acc);
+      x_row[ch] = h;
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
+    }
+  } else if (local_r < num_patches + k_dec_reg_tokens) {
+    const float* rt = sw.reg_tokens + std::size_t(local_r - num_patches) * k_dec_dim;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int ch = warp * 256 + lane + 32 * j;
+      const __half h = __float2half_rn(rt[ch]);
+      x_row[ch] = h;
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      x_row[warp * 256 + lane + 32 * j] = __float2half_rn(0.f);
+      v[j] = 0.f;
+    }
+  }
+
+  __shared__ float wbuf_ss[8];
+  const float rstd =
+      rsqrtf(kernels::block_reduce_sum<256, false>(ss, wbuf_ss) * (1.f / float(k_dec_dim)) + k_dec_eps);
+  __nv_bfloat16* out_row = out_bf16 + std::size_t(row) * k_dec_dim;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int ch = warp * 256 + lane + 32 * j;
+    out_row[ch] = __float2bfloat16_rn(v[j] * rstd * sw.norm1[ch]);
   }
 }
 
-template <int Dim>
+// Native fp16 variant: same embedding/RMSNorm but activation stays half.
 __global__ void __launch_bounds__(256)
-add_scaled_f16_vec8_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float4* __restrict__ scale,
-                           std::size_t n_vecs) {
-  constexpr int k_vecs = Dim / 8;
-  static_assert(Dim % 8 == 0 && (k_vecs & (k_vecs - 1)) == 0);
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_vecs) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const int vc = int(idx & std::size_t(k_vecs - 1));
-  const uint4 x_raw = l2::ld_rw<l2::Evict::first>(x + idx, pol);
-  const uint4 y_raw = l2::ld_stream<l2::Evict::first>(y + idx, pol);
-  const float4 s0 = scale[vc * 2];
-  const float4 s1 = scale[vc * 2 + 1];
-  const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-  const auto* xp = reinterpret_cast<const __half2*>(&x_raw);
-  const auto* yp = reinterpret_cast<const __half2*>(&y_raw);
-  uint4 dst;
-  auto* op = reinterpret_cast<__half2*>(&dst);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 xv = __half22float2(xp[k]);
-    const float2 yv = __half22float2(yp[k]);
-    op[k] = __float22half2_rn(make_float2(fmaf(yv.x, sv[2 * k], xv.x), fmaf(yv.y, sv[2 * k + 1], xv.y)));
-  }
-  l2::st16<l2::Evict::first>(x + idx, dst, pol);
-}
+embed_and_norm0_f16_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
+                           StaticWeights sw, __half* __restrict__ x_out, __half* __restrict__ out_f16) {
+  const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
+  const int row = blockIdx.x, b = row / rows_per_tile, local_r = row % rows_per_tile;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 
-template <int FfDim>
-__global__ void __launch_bounds__(256)
-swiglu_f16_vec8_kernel(const uint4* __restrict__ in, std::size_t n_vecs, uint4* __restrict__ out) {
-  constexpr std::size_t k_vecs = std::size_t(FfDim) / 8;
-  static_assert(FfDim % 8 == 0 && (k_vecs & (k_vecs - 1)) == 0);
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_vecs) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const std::size_t row = idx / k_vecs;
-  const std::size_t vc = idx & (k_vecs - 1);
-  const uint4* r = in + row * (2 * k_vecs);
-  const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
-  const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + k_vecs + vc, pol);
-  const auto* gp = reinterpret_cast<const __half2*>(&g_raw);
-  const auto* up = reinterpret_cast<const __half2*>(&u_raw);
-  uint4 dst;
-  auto* op = reinterpret_cast<__half2*>(&dst);
+  __shared__ float tok24[k_latent_channels];
+  load_latent_tok24(z, b, local_r, num_patches, apply_post_quant, sw, tok24);
+
+  float v[8], ss = 0.f;
+  __half* x_row = x_out + std::size_t(row) * k_dec_dim;
+  if (local_r < num_patches) {
 #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 g = __half22float2(gp[k]);
-    const float2 u = __half22float2(up[k]);
-    const float r0 = (g.x / (1.f + __expf(-g.x))) * u.x;
-    const float r1 = (g.y / (1.f + __expf(-g.y))) * u.y;
-    op[k] = __float22half2_rn(make_float2(r0, r1));
+    for (int j = 0; j < 8; ++j) {
+      const int ch = warp * 256 + lane + 32 * j;
+      float acc = sw.x_emb_b[ch];
+#pragma unroll
+      for (int c = 0; c < k_latent_channels; ++c) acc = fmaf(tok24[c], sw.x_emb_w[std::size_t(c) * k_dec_dim + ch], acc);
+      const __half h = __float2half_rn(acc);
+      x_row[ch] = h;
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
+    }
+  } else if (local_r < num_patches + k_dec_reg_tokens) {
+    const float* rt = sw.reg_tokens + std::size_t(local_r - num_patches) * k_dec_dim;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int ch = warp * 256 + lane + 32 * j;
+      const __half h = __float2half_rn(rt[ch]);
+      x_row[ch] = h;
+      v[j] = __half2float(h);
+      ss += v[j] * v[j];
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      x_row[warp * 256 + lane + 32 * j] = __float2half_rn(0.f);
+      v[j] = 0.f;
+    }
   }
-  l2::st16<l2::Evict::first>(out + idx, dst, pol);
+
+  __shared__ float wbuf_ss[8];
+  const float rstd =
+      rsqrtf(kernels::block_reduce_sum<256, false>(ss, wbuf_ss) * (1.f / float(k_dec_dim)) + k_dec_eps);
+  __half* out_row = out_f16 + std::size_t(row) * k_dec_dim;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int ch = warp * 256 + lane + 32 * j;
+    out_row[ch] = __float2half_rn(v[j] * rstd * sw.norm1[ch]);
+  }
 }
 
 __global__ void __launch_bounds__(256)
@@ -449,65 +492,262 @@ __global__ void extract_tiles_kernel(const void* __restrict__ raw_src, int valid
 
 }
 
+// Convert the VAE's interleaved bf16 qkv buffer into three contiguous BTHD
+// fp16 buffers for the standalone FA2 sm_70 kernel. q/k get the same RMSNorm
+// and split-half RoPE used by the existing flash prepare path; v is copied.
+__global__ void fa2_prepare_qkv_kernel(__nv_bfloat16* __restrict__ qkv,
+                                       const float2* __restrict__ rope, int rows,
+                                       __half* __restrict__ q_out, __half* __restrict__ k_out,
+                                       __half* __restrict__ v_out) {
+  const int row = blockIdx.x;
+  const int head = blockIdx.y;
+  const int lane = threadIdx.x;
+  constexpr int heads = 32, dim = 64, pairs = 24;
+  if (row >= rows) return;
+  // nn::interleaved_qkv uses per-head [q,k,v] slices, not Q/K/V planes.
+  const std::size_t base = std::size_t(row) * (3 * heads * dim) + std::size_t(head) * (3 * dim);
+  // One warp owns one head. The 32 lanes jointly stage all 64 dimensions;
+  // split-half RoPE needs partner dims d+24/d-24, which are not owned by the
+  // same lane, so the [32][64] staging buffer was reading uninitialized slots.
+  __shared__ float sq[64];
+  __shared__ float sk[64];
+  const float2 q0 = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(qkv + base)[lane]);
+  const float2 k0 = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(qkv + base + dim)[lane]);
+  const float2 vf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(qkv + base + 2 * dim)[lane]);
+  sq[2 * lane + 0] = q0.x; sq[2 * lane + 1] = q0.y;
+  sk[2 * lane + 0] = k0.x; sk[2 * lane + 1] = k0.y;
+  __syncwarp();
+
+  float qss = q0.x * q0.x + q0.y * q0.y;
+  float kss = k0.x * k0.x + k0.y * k0.y;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    qss += __shfl_xor_sync(0xffffffffu, qss, off);
+    kss += __shfl_xor_sync(0xffffffffu, kss, off);
+  }
+  const float qinv = rsqrtf(qss * (1.f / dim) + 1e-5f);
+  const float kinv = rsqrtf(kss * (1.f / dim) + 1e-5f);
+  if (lane == 0) {
+#pragma unroll
+    for (int d = 0; d < dim; ++d) { sq[d] *= qinv; sk[d] *= kinv; }
+  }
+  __syncwarp();
+
+  // rope_elem: d in [0,24) rotates with d+24; d in [24,48) rotates with d-24.
+  // d >= 48 is unchanged.
+  float qo0 = sq[2 * lane + 0], qo1 = sq[2 * lane + 1];
+  float ko0 = sk[2 * lane + 0], ko1 = sk[2 * lane + 1];
+  const int d0 = 2 * lane + 0, d1 = 2 * lane + 1;
+  if (d0 < 2 * pairs) {
+    const bool first = d0 < pairs;
+    const int ri = first ? d0 : d0 - pairs;
+    const int partner0 = first ? d0 + pairs : d0 - pairs;
+    const float2 cs0 = rope[std::size_t(row) * pairs + ri];
+    qo0 = first ? fmaf(sq[d0], cs0.x, -(sq[partner0] * cs0.y))
+                : fmaf(sq[partner0], cs0.y, sq[d0] * cs0.x);
+    ko0 = first ? fmaf(sk[d0], cs0.x, -(sk[partner0] * cs0.y))
+                : fmaf(sk[partner0], cs0.y, sk[d0] * cs0.x);
+  }
+  if (d1 < 2 * pairs) {
+    const bool first = d1 < pairs;
+    const int ri = first ? d1 : d1 - pairs;
+    const int partner1 = first ? d1 + pairs : d1 - pairs;
+    const float2 cs1 = rope[std::size_t(row) * pairs + ri];
+    qo1 = first ? fmaf(sq[d1], cs1.x, -(sq[partner1] * cs1.y))
+                : fmaf(sq[partner1], cs1.y, sq[d1] * cs1.x);
+    ko1 = first ? fmaf(sk[d1], cs1.x, -(sk[partner1] * cs1.y))
+                : fmaf(sk[partner1], cs1.y, sk[d1] * cs1.x);
+  }
+  const std::size_t dst2 = (std::size_t(row) * heads + head) * (dim / 2) + lane;
+  reinterpret_cast<__half2*>(q_out)[dst2] = __floats2half2_rn(qo0, qo1);
+  reinterpret_cast<__half2*>(k_out)[dst2] = __floats2half2_rn(ko0, ko1);
+  reinterpret_cast<__half2*>(v_out)[dst2] = __floats2half2_rn(vf.x, vf.y);
+}
+
+__global__ void fa2_finish_out_kernel(const __half* __restrict__ src, __nv_bfloat16* __restrict__ dst,
+                                      std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+}
+
+// Native fp16 qkv prepare: identical math to fa2_prepare_qkv_kernel but reads
+// an fp16 interleaved qkv buffer, skipping any bf16 round-trip.
+__global__ void fa2_prepare_qkv_f16_kernel(const __half* __restrict__ qkv,
+                                           const float2* __restrict__ rope, int rows,
+                                           __half* __restrict__ q_out, __half* __restrict__ k_out,
+                                           __half* __restrict__ v_out) {
+  const int row = blockIdx.x;
+  const int head = blockIdx.y;
+  const int lane = threadIdx.x;
+  constexpr int heads = 32, dim = 64, pairs = 24;
+  if (row >= rows) return;
+  const std::size_t base = std::size_t(row) * (3 * heads * dim) + std::size_t(head) * (3 * dim);
+  __shared__ float sq[64];
+  __shared__ float sk[64];
+  const float2 q0 = __half22float2(reinterpret_cast<const __half2*>(qkv + base)[lane]);
+  const float2 k0 = __half22float2(reinterpret_cast<const __half2*>(qkv + base + dim)[lane]);
+  const float2 vf = __half22float2(reinterpret_cast<const __half2*>(qkv + base + 2 * dim)[lane]);
+  sq[2 * lane + 0] = q0.x; sq[2 * lane + 1] = q0.y;
+  sk[2 * lane + 0] = k0.x; sk[2 * lane + 1] = k0.y;
+  __syncwarp();
+
+  float qss = q0.x * q0.x + q0.y * q0.y;
+  float kss = k0.x * k0.x + k0.y * k0.y;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    qss += __shfl_xor_sync(0xffffffffu, qss, off);
+    kss += __shfl_xor_sync(0xffffffffu, kss, off);
+  }
+  const float qinv = rsqrtf(qss * (1.f / dim) + 1e-5f);
+  const float kinv = rsqrtf(kss * (1.f / dim) + 1e-5f);
+  if (lane == 0) {
+#pragma unroll
+    for (int d = 0; d < dim; ++d) { sq[d] *= qinv; sk[d] *= kinv; }
+  }
+  __syncwarp();
+
+  float qo0 = sq[2 * lane + 0], qo1 = sq[2 * lane + 1];
+  float ko0 = sk[2 * lane + 0], ko1 = sk[2 * lane + 1];
+  const int d0 = 2 * lane + 0, d1 = 2 * lane + 1;
+  if (d0 < 2 * pairs) {
+    const bool first = d0 < pairs;
+    const int ri = first ? d0 : d0 - pairs;
+    const int partner0 = first ? d0 + pairs : d0 - pairs;
+    const float2 cs0 = rope[std::size_t(row) * pairs + ri];
+    qo0 = first ? fmaf(sq[d0], cs0.x, -(sq[partner0] * cs0.y))
+                : fmaf(sq[partner0], cs0.y, sq[d0] * cs0.x);
+    ko0 = first ? fmaf(sk[d0], cs0.x, -(sk[partner0] * cs0.y))
+                : fmaf(sk[partner0], cs0.y, sk[d0] * cs0.x);
+  }
+  if (d1 < 2 * pairs) {
+    const bool first = d1 < pairs;
+    const int ri = first ? d1 : d1 - pairs;
+    const int partner1 = first ? d1 + pairs : d1 - pairs;
+    const float2 cs1 = rope[std::size_t(row) * pairs + ri];
+    qo1 = first ? fmaf(sq[d1], cs1.x, -(sq[partner1] * cs1.y))
+                : fmaf(sq[partner1], cs1.y, sq[d1] * cs1.x);
+    ko1 = first ? fmaf(sk[d1], cs1.x, -(sk[partner1] * cs1.y))
+                : fmaf(sk[partner1], cs1.y, sk[d1] * cs1.x);
+  }
+  const std::size_t dst2 = (std::size_t(row) * heads + head) * (dim / 2) + lane;
+  reinterpret_cast<__half2*>(q_out)[dst2] = __floats2half2_rn(qo0, qo1);
+  reinterpret_cast<__half2*>(k_out)[dst2] = __floats2half2_rn(ko0, ko1);
+  reinterpret_cast<__half2*>(v_out)[dst2] = __floats2half2_rn(vf.x, vf.y);
+}
+
+// Debug-only: store elementwise absolute differences for a small sample.
+__global__ void fa2_diff_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, std::size_t count,
+                                float* out, std::size_t sample_count) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= sample_count) return;
+  const std::size_t idx = (i * 7919) % count;
+  out[i] = fabsf(__bfloat162float(a[idx]) - __bfloat162float(b[idx]));
+}
+
+// Debug-only: full-tensor |a-b|, reduced per tile. The old sampled variant above
+// only reached the first ~243 rows (tile 0), which is why per-layer "equality"
+// was reported while tiles 1..N were never compared.
+// tile_stats holds 3 floats per tile: [max |a-b|, sum |a-b|, sum |a|].
+__global__ void fa2_diff_full_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+                                     std::size_t tile_elems, int tiles, float* __restrict__ tile_stats) {
+  const int tile = blockIdx.x;
+  if (tile >= tiles) return;
+  const std::size_t base = std::size_t(tile) * tile_elems;
+  const std::size_t stride = std::size_t(gridDim.y) * blockDim.x;
+  float mx = 0.f, sum = 0.f, ref = 0.f;
+  for (std::size_t i = base + std::size_t(blockIdx.y) * blockDim.x + threadIdx.x; i < base + tile_elems; i += stride) {
+    const float va = __bfloat162float(a[i]);
+    const float d = fabsf(va - __bfloat162float(b[i]));
+    sum += d;
+    ref += fabsf(va);
+    mx = fmaxf(mx, d);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    ref += __shfl_xor_sync(0xffffffffu, ref, off);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    // abs diffs are non-negative, so the IEEE bit pattern orders like the value.
+    atomicMax(reinterpret_cast<unsigned*>(tile_stats + 3 * tile), __float_as_uint(mx));
+    atomicAdd(tile_stats + 3 * tile + 1, sum);
+    atomicAdd(tile_stats + 3 * tile + 2, ref);
+  }
+}
+
+void launch_fa2_diff_full(const __nv_bfloat16* a, const __nv_bfloat16* b, std::size_t tile_elems,
+                          int tiles, float* dev_tile_stats, cudaStream_t stream) {
+  if (tiles <= 0 || tile_elems == 0) return;
+  CUDA_CHECK(cudaMemsetAsync(dev_tile_stats, 0, std::size_t(tiles) * 3 * sizeof(float), stream));
+  const int threads = 256;
+  const int per_tile = static_cast<int>((tile_elems + threads - 1) / threads);
+  const dim3 grid(tiles, per_tile > 512 ? 512 : (per_tile < 1 ? 1 : per_tile));
+  fa2_diff_full_kernel<<<grid, threads, 0, stream>>>(a, b, tile_elems, tiles, dev_tile_stats);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fa2_diff(const __nv_bfloat16* a, const __nv_bfloat16* b, std::size_t count,
+                     float* dev_out, std::size_t sample_count, cudaStream_t stream) {
+  if (count == 0 || sample_count == 0) return;
+  fa2_diff_kernel<<<blocks_for(sample_count, 256), 256, 0, stream>>>(a, b, count, dev_out, sample_count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fa2_prepare_qkv(__nv_bfloat16* qkv, const float2* rope, int rows,
+                            __half* q_out, __half* k_out, __half* v_out, cudaStream_t stream) {
+  if (rows <= 0) return;
+  dim3 grid(rows, 32);
+  fa2_prepare_qkv_kernel<<<grid, 32, 0, stream>>>(qkv, rope, rows, q_out, k_out, v_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fa2_prepare_qkv_f16(const __half* qkv, const float2* rope, int rows,
+                                __half* q_out, __half* k_out, __half* v_out, cudaStream_t stream) {
+  if (rows <= 0) return;
+  dim3 grid(rows, 32);
+  fa2_prepare_qkv_f16_kernel<<<grid, 32, 0, stream>>>(qkv, rope, rows, q_out, k_out, v_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fa2_finish_out(const __half* fa2_out, __nv_bfloat16* out, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  fa2_finish_out_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(fa2_out, out, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fa2_finish_out_f16(const __half* fa2_out, __half* out, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  CUDA_CHECK(cudaMemcpyAsync(out, fa2_out, count * sizeof(__half), cudaMemcpyDeviceToDevice, stream));
+}
+
 void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream) {
   const std::size_t rows = std::size_t(B) * (std::size_t(T) * H * W + k_dec_suffix_tokens);
   build_rope_kernel<<<blocks_for(rows, 256), 256, 0, stream>>>(B, T, H, W, rope, segs);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_embed_fp16(const float* z, int B, int T, int H, int W, bool apply_post_quant,
-                       const StaticWeights& sw, __half* x_out, cudaStream_t stream) {
-  if (B <= 0 || T <= 0 || H <= 0 || W <= 0) return;
-  if (!z || !x_out) throw std::invalid_argument("vae::embed_fp16: null pointer");
-  const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
-  embed_and_norm0_quant_kernel<false><<<total_rows, 256, 0, stream>>>(
-      z, T, H, W, apply_post_quant, sw, x_out, nullptr, nullptr);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                               const StaticWeights& sw, __half* x_out, std::int8_t* q_codes, float* q_scale,
                               cudaStream_t stream) {
-  if (B <= 0 || T <= 0 || H <= 0 || W <= 0) return;
-  if (!z || !x_out || !q_codes || !q_scale) throw std::invalid_argument("vae::embed_norm0_quant: null pointer");
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
-  embed_and_norm0_quant_kernel<true><<<total_rows, 256, 0, stream>>>(
+  embed_and_norm0_quant_kernel<<<total_rows, 256, 0, stream>>>(
       z, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, int dim, cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!aligned16(x) || !aligned16(y) || !aligned16(scale))
-    throw std::invalid_argument("vae::add_scaled_f16: pointers must be 16-byte aligned");
-  const std::size_t n_vecs = std::size_t(rows) * (std::size_t(dim) / 8);
-  const unsigned grid = static_cast<unsigned>(blocks_for(n_vecs, 256));
-  auto* xv = reinterpret_cast<uint4*>(x);
-  const auto* yv = reinterpret_cast<const uint4*>(y);
-  const auto* sv = reinterpret_cast<const float4*>(scale);
-  if (dim == 1024)
-    add_scaled_f16_vec8_kernel<1024><<<grid, 256, 0, stream>>>(xv, yv, sv, n_vecs);
-  else if (dim == 2048)
-    add_scaled_f16_vec8_kernel<2048><<<grid, 256, 0, stream>>>(xv, yv, sv, n_vecs);
-  else
-    throw std::invalid_argument("vae::add_scaled_f16: unsupported dim " + std::to_string(dim));
+void launch_embed_norm0_bf16(const float* z, int B, int T, int H, int W, bool apply_post_quant,
+                             const StaticWeights& sw, __half* x_out, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+  const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
+  embed_and_norm0_bf16_kernel<<<total_rows, 256, 0, stream>>>(z, T, H, W, apply_post_quant, sw, x_out, out_bf16);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_swiglu_f16(const __half* in, int rows, int ff_dim, __half* out, cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!aligned16(in) || !aligned16(out))
-    throw std::invalid_argument("vae::swiglu_f16: pointers must be 16-byte aligned");
-  const std::size_t n_vecs = std::size_t(rows) * (std::size_t(ff_dim) / 8);
-  const unsigned grid = static_cast<unsigned>(blocks_for(n_vecs, 256));
-  const auto* iv = reinterpret_cast<const uint4*>(in);
-  auto* ov = reinterpret_cast<uint4*>(out);
-  if (ff_dim == 4096)
-    swiglu_f16_vec8_kernel<4096><<<grid, 256, 0, stream>>>(iv, n_vecs, ov);
-  else if (ff_dim == 8192)
-    swiglu_f16_vec8_kernel<8192><<<grid, 256, 0, stream>>>(iv, n_vecs, ov);
-  else
-    throw std::invalid_argument("vae::swiglu_f16: unsupported ff_dim " + std::to_string(ff_dim));
+void launch_embed_norm0_f16(const float* z, int B, int T, int H, int W, bool apply_post_quant,
+                            const StaticWeights& sw, __half* x_out, __half* out_f16, cudaStream_t stream) {
+  const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
+  embed_and_norm0_f16_kernel<<<total_rows, 256, 0, stream>>>(z, T, H, W, apply_post_quant, sw, x_out, out_f16);
   CUDA_CHECK(cudaGetLastError());
 }
 

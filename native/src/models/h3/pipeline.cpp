@@ -342,6 +342,8 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
   model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
+  model.fp8_blocks = false;
+  model.fp8_fold.clear();
 }
 
 std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
@@ -1192,17 +1194,22 @@ class H3Pipeline final : public engine::Pipeline {
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
-    if (decode_scratch > model_.arena.capacity()) {
+    {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
       const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
-      if (options_.is_oneshot && mapped + decode_scratch + (std::size_t(256) << 20) > budget) {
+      const std::size_t decode_arena_needed = std::max(model_.arena.capacity(), decode_scratch);
+      if (options_.is_oneshot || mapped + decode_arena_needed + (std::size_t(256) << 20) > budget) {
         if (stream) gpu::sync_setup(stream);
         model_.graph_cache.reset();
         plan::release_caches(model_.plan);
-        model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-        model_.controlnet.reset();
-        is_ready_ = false;
-      } else {
+        if (options_.is_oneshot) {
+          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
+          model_.controlnet.reset();
+          is_ready_ = false;
+        } else {
+          park_heaps(model_, stream, "decode_vram");
+        }
+      } else if (decode_scratch > model_.arena.capacity()) {
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
                                 std::size_t(256) << 20, "decode_vram");
       }

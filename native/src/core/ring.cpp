@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -16,6 +19,40 @@ namespace tela {
 namespace {
 
 constexpr std::size_t k_huge_bytes = std::size_t(2) << 20;
+
+// DEBUG (TELA_RING_PROFILE=1): how much time the feeder thread spends uploading
+// vs waiting for the compute stream to free a slot, and the achieved bandwidth.
+struct RingProfile {
+  bool on = std::getenv("TELA_RING_PROFILE") != nullptr;
+  double upload_ms = 0, wait_slot_ms = 0, issue_ms = 0;
+  std::size_t bytes = 0;
+  long pieces = 0;
+  ~RingProfile() {
+    if (!on || pieces == 0) return;
+    const double gb = double(bytes) / (1024.0 * 1024.0 * 1024.0);
+    std::printf("[ring-profile] pieces=%ld bytes=%.2f GiB\n", pieces, gb);
+    std::printf("[ring-profile]   wait_for_freed_slot=%.2fs  upload_enqueue=%.2fs  issue=%.2fs\n", wait_slot_ms / 1e3,
+                upload_ms / 1e3, issue_ms / 1e3);
+    std::printf("[ring-profile]   achieved H2D bandwidth=%.2f GB/s (upload time only)\n",
+                upload_ms > 0 ? gb / (upload_ms / 1e3) : 0.0);
+    std::fflush(stdout);
+  }
+};
+
+RingProfile& ring_profile() {
+  static RingProfile p;
+  return p;
+}
+
+struct RingClock {
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  double lap() {
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+    t0 = now;
+    return ms;
+  }
+};
 
 std::size_t align_page_checked(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
@@ -193,6 +230,20 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
       compute_(compute) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
+  // Without an uploader the pieces go through a raw cudaMemcpyAsync from pageable
+  // host memory, which is synchronous for the caller and measured ~1.0 GB/s on this
+  // machine (pageable H2D ceiling is ~4.8 GB/s, staged through pinned ~5.1 GB/s).
+  // Own one when the caller has none, unless TELA_RING_OWN_UPLOADER=0.
+  if (!uploader_) {
+    static const bool allow_own = [] {
+      const char* v = std::getenv("TELA_RING_OWN_UPLOADER");
+      return !v || v[0] != '0';
+    }();
+    if (allow_own) {
+      owned_uploader_ = std::make_unique<PinnedUploader>("ring_stream");
+      uploader_ = owned_uploader_.get();
+    }
+  }
   for (const auto& copies : pieces.copies)
     for (const Copy& copy : copies) {
       if (copy.file && !uploader_) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
@@ -242,10 +293,15 @@ Ring::~Ring() noexcept {
 }
 
 void Ring::upload_piece(int piece) {
+  RingProfile& prof = ring_profile();
+  RingClock clk;
   if (piece >= window_.slots) freed_[static_cast<std::size_t>(piece - window_.slots)].wait_on(copy_);
+  prof.wait_slot_ms += clk.lap();
   std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_.slot_bytes;
   const auto& copies = pieces_.copies[static_cast<std::size_t>(piece)];
-  if (uploader_ && copies.size() > 1) {
+  std::size_t piece_bytes = 0;
+  for (const Copy& copy : copies) piece_bytes += copy.bytes;
+  if (uploader_) {
     std::vector<DevCopy> batch;
     batch.reserve(copies.size());
     for (const Copy& copy : copies) {
@@ -265,6 +321,9 @@ void Ring::upload_piece(int piece) {
     }
   }
   copied_[static_cast<std::size_t>(piece)].record(copy_);
+  prof.upload_ms += clk.lap();
+  prof.bytes += piece_bytes;
+  ++prof.pieces;
 }
 
 void Ring::prefetch() {

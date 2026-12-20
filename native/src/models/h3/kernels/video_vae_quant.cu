@@ -48,6 +48,128 @@ add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __
   rms_norm_convrot_quant_int8(v, ss, row, next_norm, q_codes, q_scale);
 }
 
+// bf16 variant: residual add + RMSNorm, writes bf16 activations (no ConvRot, no int8 quantization)
+__global__ void __launch_bounds__(128)
+add_scaled_rms_norm_bf16_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
+                                const float* __restrict__ scale, const float* __restrict__ next_norm,
+                                __nv_bfloat16* __restrict__ out_bf16, int row_begin) {
+  const int row = blockIdx.x + row_begin, tid = threadIdx.x, col0 = tid * 16;
+  uint4* x_vec = reinterpret_cast<uint4*>(x + std::size_t(row) * k_dec_dim + col0);
+  const uint4* y_vec = reinterpret_cast<const uint4*>(y + std::size_t(row) * k_dec_dim + col0);
+  const uint4 x0 = x_vec[0], x1 = x_vec[1], y0 = y_vec[0], y1 = y_vec[1];
+  float sc[16];
+  const float4* sc4 = reinterpret_cast<const float4*>(scale + col0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 f = sc4[i];
+    sc[4 * i] = f.x, sc[4 * i + 1] = f.y, sc[4 * i + 2] = f.z, sc[4 * i + 3] = f.w;
+  }
+
+  float v[16], ss = 0.f;
+  uint4 ox[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const __half2* xh = reinterpret_cast<const __half2*>(p == 0 ? &x0 : &x1);
+    const __nv_bfloat162* yb = reinterpret_cast<const __nv_bfloat162*>(p == 0 ? &y0 : &y1);
+    __half2* oh = reinterpret_cast<__half2*>(&ox[p]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 xf = __half22float2(xh[i]), yf = __bfloat1622float2(yb[i]);
+      const int idx = p * 8 + 2 * i;
+      const __half2 nh2 = __float22half2_rn({fmaf(yf.x, sc[idx], xf.x), fmaf(yf.y, sc[idx + 1], xf.y)});
+      oh[i] = nh2;
+      const float2 nf = __half22float2(nh2);
+      v[idx] = nf.x, v[idx + 1] = nf.y;
+      ss += nf.x * nf.x + nf.y * nf.y;
+    }
+  }
+  x_vec[0] = ox[0];
+  x_vec[1] = ox[1];
+  if (!next_norm) return;
+
+  __shared__ float wbuf_ss[4];
+  const float rstd =
+      rsqrtf(kernels::block_reduce_sum<128, false>(ss, wbuf_ss) * (1.f / float(k_dec_dim)) + k_dec_eps);
+  const float4* nw4 = reinterpret_cast<const float4*>(next_norm + col0);
+  uint4 packed[2];
+  auto* dst = reinterpret_cast<__nv_bfloat16*>(packed);
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 nw = nw4[p * 4 + i];
+      const int idx = p * 8 + 4 * i;
+      dst[idx] = __float2bfloat16_rn(v[idx] * rstd * nw.x);
+      dst[idx + 1] = __float2bfloat16_rn(v[idx + 1] * rstd * nw.y);
+      dst[idx + 2] = __float2bfloat16_rn(v[idx + 2] * rstd * nw.z);
+      dst[idx + 3] = __float2bfloat16_rn(v[idx + 3] * rstd * nw.w);
+    }
+  }
+  reinterpret_cast<uint4*>(out_bf16 + std::size_t(row) * k_dec_dim + col0)[0] = packed[0];
+  reinterpret_cast<uint4*>(out_bf16 + std::size_t(row) * k_dec_dim + col0)[1] = packed[1];
+}
+
+// Native fp16 variant: residual add + RMSNorm, no bf16 conversion anywhere.
+__global__ void __launch_bounds__(128)
+add_scaled_rms_norm_f16_kernel(__half* __restrict__ x, const __half* __restrict__ y,
+                               const float* __restrict__ scale, const float* __restrict__ next_norm,
+                               __half* __restrict__ out_f16) {
+  const int row = blockIdx.x, tid = threadIdx.x, col0 = tid * 16;
+  uint4* x_vec = reinterpret_cast<uint4*>(x + std::size_t(row) * k_dec_dim + col0);
+  const uint4* y_vec = reinterpret_cast<const uint4*>(y + std::size_t(row) * k_dec_dim + col0);
+  const uint4 x0 = x_vec[0], x1 = x_vec[1], y0 = y_vec[0], y1 = y_vec[1];
+  float sc[16];
+  const float4* sc4 = reinterpret_cast<const float4*>(scale + col0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 f = sc4[i];
+    sc[4 * i] = f.x, sc[4 * i + 1] = f.y, sc[4 * i + 2] = f.z, sc[4 * i + 3] = f.w;
+  }
+
+  float v[16], ss = 0.f;
+  uint4 ox[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const __half2* xh = reinterpret_cast<const __half2*>(p == 0 ? &x0 : &x1);
+    const __half2* yh = reinterpret_cast<const __half2*>(p == 0 ? &y0 : &y1);
+    __half2* oh = reinterpret_cast<__half2*>(&ox[p]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 xf = __half22float2(xh[i]), yf = __half22float2(yh[i]);
+      const int idx = p * 8 + 2 * i;
+      const __half2 nh2 = __float22half2_rn({fmaf(yf.x, sc[idx], xf.x), fmaf(yf.y, sc[idx + 1], xf.y)});
+      oh[i] = nh2;
+      const float2 nf = __half22float2(nh2);
+      v[idx] = nf.x, v[idx + 1] = nf.y;
+      ss += nf.x * nf.x + nf.y * nf.y;
+    }
+  }
+  x_vec[0] = ox[0];
+  x_vec[1] = ox[1];
+  if (!next_norm) return;
+
+  __shared__ float wbuf_ss[4];
+  const float rstd =
+      rsqrtf(kernels::block_reduce_sum<128, false>(ss, wbuf_ss) * (1.f / float(k_dec_dim)) + k_dec_eps);
+  const float4* nw4 = reinterpret_cast<const float4*>(next_norm + col0);
+  uint4 packed[2];
+  auto* dst = reinterpret_cast<__half*>(packed);
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 nw = nw4[p * 4 + i];
+      const int idx = p * 8 + 4 * i;
+      dst[idx] = __float2half_rn(v[idx] * rstd * nw.x);
+      dst[idx + 1] = __float2half_rn(v[idx + 1] * rstd * nw.y);
+      dst[idx + 2] = __float2half_rn(v[idx + 2] * rstd * nw.z);
+      dst[idx + 3] = __float2half_rn(v[idx + 3] * rstd * nw.w);
+    }
+  }
+  reinterpret_cast<uint4*>(out_f16 + std::size_t(row) * k_dec_dim + col0)[0] = packed[0];
+  reinterpret_cast<uint4*>(out_f16 + std::size_t(row) * k_dec_dim + col0)[1] = packed[1];
+}
+
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
 quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std::uint8_t* __restrict__ q_out,
@@ -133,6 +255,20 @@ rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
                                   const float* next_norm, std::int8_t* q_codes, float* q_scale, cudaStream_t stream) {
   add_scaled_rms_norm_quant_kernel<<<rows, 128, 0, stream>>>(x, y, scale, next_norm, q_codes, q_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_add_scaled_norm_bf16(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
+                                 const float* next_norm, __nv_bfloat16* out_bf16, cudaStream_t stream,
+                                 int row_begin) {
+  add_scaled_rms_norm_bf16_kernel<<<rows, 128, 0, stream>>>(x, y, scale, next_norm, out_bf16, row_begin);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_add_scaled_norm_f16(int rows, __half* x, const __half* y, const float* scale,
+                                const float* next_norm, __half* out_f16, cudaStream_t stream) {
+  if (rows <= 0) return;
+  add_scaled_rms_norm_f16_kernel<<<rows, 128, 0, stream>>>(x, y, scale, next_norm, out_f16);
   CUDA_CHECK(cudaGetLastError());
 }
 

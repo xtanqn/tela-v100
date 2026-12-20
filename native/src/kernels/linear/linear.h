@@ -19,15 +19,17 @@ enum class Format : std::uint8_t {
   bf16,
   int4,
   nvfp4,
+  fp8,  // e4m3 weights, single f32 per-tensor scale (comfy_quant W8A8)
 };
 inline constexpr std::pair<std::string_view, Format> format_names[] = {
-    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4}};
+    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4},
+    {"fp8", Format::fp8}};
 
 enum class Path : std::uint8_t { base, w4a8 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
 
 inline constexpr bool is_quantized(Format format) {
-  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4;
+  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4 || format == Format::fp8;
 }
 
 struct Weight {
@@ -45,6 +47,13 @@ struct Weight {
   const std::uint8_t* block_scale = nullptr;
   int hadamard = 0;
   int scale_stride = 0;
+  // True when codes already holds fp16 bit patterns in a bf16-sized footprint
+  // (fp16 spill): fp16 GEMMs may read codes directly; bf16 GEMMs must NOT.
+  bool codes_f16 = false;
+  // True when codes holds 1-byte e4m3 values and scale[rows] holds per-row
+  // (or broadcast scalar) f32 scales. DiT materializes these to fp16/bf16 on
+  // demand before the dense GEMMs.
+  bool codes_fp8 = false;
 };
 
 enum class Input : std::uint8_t {
@@ -72,6 +81,9 @@ struct Coded {
 struct Residual {
   const __nv_bfloat16* y = nullptr;
   const float* gate = nullptr;
+  // Scaled-domain (Sol-Attn fp16 chain): y holds values divided by y_scale;
+  // ada_norm multiplies them back before the gate product and residual add.
+  float y_scale = 1.f;
 };
 struct Norm {
   const __nv_bfloat16* weight = nullptr;
@@ -124,6 +136,14 @@ inline bool swiglu_quant_supported(Format format, Path path, int group_size = 0)
 void quantize_weight(Format format, const float* w, std::optional<std::uint64_t> seed, const Weight& out,
                      cudaStream_t stream);
 void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t stream);
+// e4m3 weights + f32 scale (comfy_quant fp8 W8A8); defined in fp8.cu.
+// scale[0..rows-1] is per-row (a checkpoint scalar is broadcast at load).
+void fp8_dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
+void fp8_dequantize_weight_half(const Weight& w, __half* out, cudaStream_t stream);
+void fp8_dequantize_weight_bf16(const Weight& w, __nv_bfloat16* out, cudaStream_t stream);
+void fp8_quantize_weight(const float* w, const Weight& out, cudaStream_t stream);
+void convert_f32_to_f16(const float* src, __half* dst, std::size_t count, cudaStream_t stream);
+void convert_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
 
 namespace int8 {
 
@@ -163,9 +183,15 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 namespace bf16 {
 std::size_t coded_bytes(Input input, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
+// Scaled-domain swiglu materialization: up_scale != 1 divides the up branch
+// (Sol-Attn fp16 chain); the output lives in a /up_scale domain.
+Coded quantize_scaled(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream,
+                      float up_scale);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_add(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream);
+// fp16 spill variant: same 2-byte footprint as bf16, contents are __half.
+void quantize_weight_f16(const float* w, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 }
 

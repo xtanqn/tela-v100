@@ -216,6 +216,7 @@ struct StageTransfer {
   int audio_rate = 0;
   double encode_ms = 0.0;
   double pack_ms = 0.0;
+  double mux_ms = 0.0;
   double sample_ms = 0.0;
   double decode_ms = 0.0;
   double restore_ms = 0.0;
@@ -269,6 +270,7 @@ void populate_outputs(const RenderResult& r, tela_outputs& out) noexcept {
   out.is_cache_hit = r.is_cache_hit;
   out.encode_ms = r.encode_ms;
   out.pack_ms = r.pack_ms;
+  out.mux_ms = r.mux_ms;
   out.sample_ms = r.sample_ms;
   out.decode_ms = r.decode_ms;
   out.restore_ms = r.restore_ms;
@@ -582,6 +584,7 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     xfer.audio_rate = base.audio_rate;
     xfer.encode_ms = base.encode_ms;
     xfer.pack_ms = base.pack_ms;
+    xfer.mux_ms = base.mux_ms;
     xfer.sample_ms = base.sample_ms;
     xfer.decode_ms = base.decode_ms;
     xfer.restore_ms = base.restore_ms;

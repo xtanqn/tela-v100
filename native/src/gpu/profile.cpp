@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/parse.h"
+#include "kernels/attn/attn.h"
 
 #include <stdexcept>
 #include <type_traits>
@@ -120,6 +121,8 @@ bool supported(linear::Format format, linear::Path path, const Facts& facts) {
 bool supported(attn::Path path, const Facts& facts) {
   if (path == attn::Path::mma_fp8) return facts.has_fp8;
   if (path == attn::Path::mma_fp4) return facts.has_fp4;
+  // The Sol kernels are built for sm_70 only and need to be linked in.
+  if (path == attn::Path::sol) return facts.cc == 70 && attn::sol_available();
   return true;
 }
 

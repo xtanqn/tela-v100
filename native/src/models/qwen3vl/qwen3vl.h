@@ -6,6 +6,7 @@
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -40,7 +41,7 @@ inline constexpr int k_vision_pieces_w4 = 5;
 inline constexpr int k_w4_group = 32;
 inline constexpr int k_mlp_chunk = 4096;
 
-enum class WeightPrecision : std::uint8_t { int8, int4, w4a8, nvfp4, nvfp4a8, bf16 };
+enum class WeightPrecision : std::uint8_t { int8, int4, w4a8, nvfp4, nvfp4a8, bf16, convrot };
 
 inline constexpr bool is_nvfp4_precision(WeightPrecision precision) noexcept {
   return precision == WeightPrecision::nvfp4 || precision == WeightPrecision::nvfp4a8;
@@ -185,6 +186,20 @@ struct LayerNvfp4 {
   bool scales_packed = true;
 };
 
+// ComfyUI convrot_w4a4 text-encoder layer: packed signed INT4 weights (K/2
+// bytes per row, low nibble = even column) rotated by a normalized 256-point
+// Hadamard matrix along K, with one F32 scale per output row.
+struct ConvrotWeight {
+  const std::uint8_t* codes = nullptr;
+  const float* scale = nullptr;
+  int rows = 0, cols = 0;
+};
+
+struct LayerConvrot {
+  ConvrotWeight qkv, o, gate_up, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
 struct VisionBlock {
   linear::Weight qkv, proj, fc1, fc2;
   const __nv_bfloat16 *norm1_w = nullptr, *norm1_b = nullptr, *norm2_w = nullptr, *norm2_b = nullptr;
@@ -226,8 +241,11 @@ struct W4A8ExportOptions {
 
 bool is_qwen3vl_checkpoint(const Safetensors& checkpoint);
 bool is_w4a8_checkpoint(const Safetensors& checkpoint);
+bool is_convrot_checkpoint(const Safetensors& checkpoint);
 bool is_nvfp4_checkpoint(const Safetensors& checkpoint);
 bool is_bf16_checkpoint(const Safetensors& checkpoint);
+Host load_convrot(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
+                  std::size_t peer_host_need_bytes = 0);
 Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
           std::size_t peer_host_need_bytes = 0);
 Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
@@ -255,6 +273,7 @@ LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool ha
                         const Config& cfg = Config::qwen3vl_32b());
 LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard = 0, bool scales_packed = true,
                           bool has_pre_scale = false, const Config& cfg = Config::qwen3vl_32b());
+LayerConvrot layer_convrot_at(const std::byte* slot, const Config& cfg = Config::qwen3vl_32b());
 std::vector<VisionStage> vision_schedule(const Config& cfg, int v_pieces);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg = Config::qwen3vl_32b());
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2,
@@ -388,6 +407,9 @@ linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight
 void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, int hidden, float eps,
                           __nv_bfloat16* out, cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
+void convrot_dequant_i4_to_f16(const std::int8_t* packed, const float* row_scale, int rows, int cols, __half* out,
+                               cudaStream_t stream);
+void convrot_rotate_bf16_to_f16(const __nv_bfloat16* x, int rows, int cols, __half* out, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
                      cudaStream_t stream);
@@ -407,6 +429,10 @@ void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerNvfp4
                       __nv_bfloat16* prefix_kv, linear::Path proj_path, linear::Path down_path,
                       const AttnCapture* capture = nullptr, int attn_chunk = k_mlp_chunk,
                       int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
+void forward_lm_layer_convrot(nn::Ctx& c, int index, const Config& cfg, const LayerConvrot& w, const Rows& rows,
+                              float* h, __nv_bfloat16* prefix_kv, const AttnCapture* capture = nullptr,
+                              int attn_chunk = k_mlp_chunk, int mlp_chunk_rows = k_mlp_chunk,
+                              bool is_single_kv_slot = false);
 
 struct Span {
   Picture first, second;

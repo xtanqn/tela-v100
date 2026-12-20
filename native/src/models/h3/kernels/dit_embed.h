@@ -27,6 +27,9 @@ void sample_curve(const float* table, const float* t, int n, float* out, cudaStr
 void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, float eps, const float* shift,
               const float* scale, const __nv_bfloat16* w, const float* b, int outputs, float* y, cudaStream_t stream,
               const std::int32_t* row_t = nullptr);
+void run_head_f32(const __nv_bfloat16* x, int n, const float* norm_weight, float eps, const float* shift,
+                  const float* scale, const float* w, const float* b, int outputs, float* y, cudaStream_t stream,
+                  const std::int32_t* row_t = nullptr);
 
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out,
              cudaStream_t stream, const float* mask = nullptr);

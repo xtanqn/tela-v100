@@ -118,10 +118,12 @@ void apply_quant(Options& opts, std::string_view value) {
   };
   static constexpr std::pair<std::string_view, attn::Path> k_attn[] = {
       {"fp4", attn::Path::mma_fp4}, {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+      {"sol", attn::Path::sol},
   };
   static constexpr std::pair<std::string_view, attn::Path> k_attn_dense[] = {
       {"f16", attn::Path::mma_int8_f16}, {"fp4", attn::Path::mma_fp4},
       {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+      {"sol", attn::Path::sol},
   };
 
   if (part == "dit") {
