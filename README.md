@@ -1,3 +1,5 @@
+> 🌐 语言 / Language: **简体中文** ([README.md](README.md)) · [English](README.en.md)
+
 # tela-v100 — Tesla V100 / sm70 定制推理引擎
 
 > **非官方分支 · 维护者：[@xtanqn](https://github.com/xtanqn)** · 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.25`
