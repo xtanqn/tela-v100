@@ -25,13 +25,13 @@
 - `tela serve`：启动、`/health`、`/metrics`、`/v1/models`、`POST /v1/videos`、状态轮询、`/v1/videos/{id}/content` 下载通过；成片视频流与 CLI 一致。
   - 单次请求 `options` 不允许覆盖 `vram-budget` 等服务端全局选项，需在启动 serve 时配置。
   - 显式 checkpoint 不在模型根目录时，`/v1/models` 的 active fallback 条目 capability 为空；启动时加 `--models E:/models` 可补齐。
+- FP8 + `:fold` LoRA 快速路径（2026-12-23）：严格限定在 `model.fp8_blocks` 且全部为标准 LoRA factor 的场景，使用 V100 FP16 Tensor Core 逐个计算 delta 并累加到同一个 FP32 缓冲（支持多 LoRA），再用融合 kernel 完成 FP8 反量化 + delta 相加 + FP16/BF16 写出；DoRA/LoHa/LoKr/diff 或含 row slice / GEMM 失败整体回退原精确 FP32 fold。`TELA_FP8_FOLD_FAST=0` 可退回旧路径。V100 0.4MP/124f 单 LoRA 实测 DiT 56.74s → 51.59s（-5.15s，-9.1%）；22f 双 LoRA（turbo_v4:0.75 + H3_Combat_V2:0.5）DiT 19.92s → 12.73s（-7.19s，-36.1%）；峰值显存不变；INT8 成片 MD5 与备份旧内核一致。改前全量备份：`E:\Cindy\tela\_backup\tela-v100-sm70-full-20261223-fp8fold`。后续计划（暂不实施）：delta 缓冲降为 FP16、方案二激活侧低秩旁路，详见 `tela-v100-优化开发文档.md` §4.11。
 - Spark int8 路径：已修复 FP16Safe 下的 dtype 错误，成片不再输出噪点；但 V100 上慢于 Sol。
 
 ### 已知限制 / 未完成
 
 - V100 Spark 只有 int8/fp8 实现，sm70 上没有原生 int8 MMA，走软件模拟 `mma_m16n8k32_s8_emul`，比 Sol 慢约 3 倍；sm70 选 Spark 时会输出告警。官方 Spark-H3 BF16 内核只支持 SM80/86/89/90/100/120，没有 SM70；若要 V100 fp16 Spark 需新写 Volta 原生 FP16 Tensor Core 内核。
 - 5.25 新模型/入口（Ideogram4、TaoMate-RefVSR、extend/dub/guidance/SLG 等）尚未逐个做 V100 实机回归。
-- `tela-upgrade-import` 临时 worktree 尚未清理；确认不再需要后删除。
 - 主树 `tela-main` 尚未切换到 5.25。
 
 ## 仓库与分支

@@ -664,7 +664,6 @@ Block materialize_fp8_block(const Model& model, const Block& src, int block_inde
           count * sizeof(float) > b.fp8_fold_values_bytes)
         throw std::logic_error("fp8 fold scratch is too small");
       auto* values = reinterpret_cast<float*>(b.fp8_fold_values);
-      linear::fp8_dequantize_weight(s, values, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.fp8_fold_factors, hf->storage.data(), hf->storage.size(),
                                  cudaMemcpyHostToDevice, stream));
       std::vector<lora::Factors> factors;
@@ -672,11 +671,18 @@ Block materialize_fp8_block(const Model& model, const Block& src, int block_inde
       const auto host_base = reinterpret_cast<std::uintptr_t>(hf->storage.data());
       const auto dev_base = reinterpret_cast<std::uintptr_t>(b.fp8_fold_factors);
       for (const lora::Factors& f : hf->items) factors.push_back(lora::rebase(f, host_base, dev_base));
-      lora::fold(values, s.rows, s.cols, factors, stream, b.fp8_fold_ws, k_fp8_fold_ws_bytes);
-      if (to_half)
-        linear::convert_f32_to_f16(values, reinterpret_cast<__half*>(base + off), count, stream);
-      else
-        linear::convert_f32_to_bf16(values, reinterpret_cast<__nv_bfloat16*>(base + off), count, stream);
+      const bool fast_ok = lora::fold_fp8_fast(
+          static_cast<const std::uint8_t*>(s.codes), s.scale, s.rows, s.cols, factors, b.fp8_fold_factors,
+          b.fp8_fold_factors_bytes, hf->storage.data(), hf->storage.size(), values, b.fp8_fold_values_bytes,
+          b.fp8_fold_ws, k_fp8_fold_ws_bytes, base + off, to_half, stream);
+      if (!fast_ok) {
+        linear::fp8_dequantize_weight(s, values, stream);
+        lora::fold(values, s.rows, s.cols, factors, stream, b.fp8_fold_ws, k_fp8_fold_ws_bytes);
+        if (to_half)
+          linear::convert_f32_to_f16(values, reinterpret_cast<__half*>(base + off), count, stream);
+        else
+          linear::convert_f32_to_bf16(values, reinterpret_cast<__nv_bfloat16*>(base + off), count, stream);
+      }
     } else {
       if (to_half)
         linear::fp8_dequantize_weight_half(s, reinterpret_cast<__half*>(base + off), stream);

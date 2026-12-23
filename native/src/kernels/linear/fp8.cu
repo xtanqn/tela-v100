@@ -80,6 +80,36 @@ dequantize_fp8_rows(const std::uint8_t* __restrict__ codes, const float* __restr
   }
 }
 
+// Fused equivalent of fp8_dequantize_weight + adding a pre-scaled FP32 LoRA
+// delta + converting to the compute dtype. This is FP8-resident-only and
+// removes the FP32 full-weight round trip used by the generic fold path.
+template <class OutT>
+__global__ void __launch_bounds__(k_threads)
+dequantize_fp8_add_rows(const std::uint8_t* __restrict__ codes, const float* __restrict__ scale,
+                        const float* __restrict__ delta, OutT* __restrict__ out, int cols) {
+  const int row = blockIdx.x;
+  const std::size_t base = std::size_t(row) * cols;
+  const float s = scale[row];
+  if ((cols & 3) == 0) {
+    const int vec = cols >> 2;
+    const std::uint32_t* in4 = reinterpret_cast<const std::uint32_t*>(codes + base);
+    const float4* dv4 = reinterpret_cast<const float4*>(delta + base);
+    for (int i = threadIdx.x; i < vec; i += blockDim.x) {
+      const std::uint32_t raw = in4[i];
+      const float4 dv = dv4[i];
+      const std::uint8_t b0 = static_cast<std::uint8_t>(raw & 0xffu);
+      const std::uint8_t b1 = static_cast<std::uint8_t>((raw >> 8) & 0xffu);
+      const std::uint8_t b2 = static_cast<std::uint8_t>((raw >> 16) & 0xffu);
+      const std::uint8_t b3 = static_cast<std::uint8_t>(raw >> 24);
+      store4(out + base + std::size_t(i) * 4, decode_e4m3(b0) * s + dv.x, decode_e4m3(b1) * s + dv.y,
+             decode_e4m3(b2) * s + dv.z, decode_e4m3(b3) * s + dv.w);
+    }
+  } else {
+    for (int j = threadIdx.x; j < cols; j += blockDim.x)
+      out[base + j] = to_out<OutT>(decode_e4m3(codes[base + j]) * s + delta[base + j]);
+  }
+}
+
 __global__ void __launch_bounds__(k_threads)
 quantize_fp8_rows(const float* __restrict__ w, std::uint8_t* __restrict__ codes, float* __restrict__ scale,
                   int cols) {
@@ -153,6 +183,23 @@ void fp8_dequantize_weight_half(const Weight& w, __half* out, cudaStream_t strea
 
 void fp8_dequantize_weight_bf16(const Weight& w, __nv_bfloat16* out, cudaStream_t stream) {
   launch_dequant<__nv_bfloat16>(w, out, stream);
+}
+
+template <class OutT>
+void launch_dequant_add(const Weight& w, const float* delta, OutT* out, cudaStream_t stream) {
+  if (w.rows <= 0 || w.cols <= 0) return;
+  if (!w.codes || !w.scale || !delta || !out) throw std::runtime_error("fp8_dequantize_weight_add: null buffer");
+  dequantize_fp8_add_rows<OutT><<<static_cast<unsigned>(w.rows), k_threads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(w.codes), w.scale, delta, out, w.cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_dequantize_weight_add_half(const Weight& w, const float* delta, __half* out, cudaStream_t stream) {
+  launch_dequant_add<__half>(w, delta, out, stream);
+}
+
+void fp8_dequantize_weight_add_bf16(const Weight& w, const float* delta, __nv_bfloat16* out, cudaStream_t stream) {
+  launch_dequant_add<__nv_bfloat16>(w, delta, out, stream);
 }
 
 void fp8_quantize_weight(const float* w, const Weight& out, cudaStream_t stream) {

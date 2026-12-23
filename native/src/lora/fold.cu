@@ -5,19 +5,29 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/reduce.cuh"
+#include "kernels/linear/blas.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace tela::lora {
 namespace {
 
 constexpr int k_threads = 256;
 constexpr std::size_t k_default_scratch_bytes = std::size_t(64) << 20;
+
+__global__ void bf16_to_f16_inplace_kernel(__nv_bfloat16* data, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const __nv_bfloat16 src = data[i];
+  reinterpret_cast<__half*>(data)[i] = __float2half_rn(__bfloat162float(src));
+}
 
 __device__ __forceinline__ float load_delta_value(const __nv_bfloat16* p, std::size_t i) {
   return __bfloat162float(p[i]);
@@ -372,6 +382,115 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
     }
   }
   if (local_arena.capacity() > 0) gpu::sync_setup(stream);
+}
+
+bool fold_fp8_fast(const std::uint8_t* codes, const float* row_scales, int rows, int cols,
+                   std::span<const Factors> factors, std::byte* factor_dev, std::size_t factor_dev_bytes,
+                   const std::byte* factor_host_backup, std::size_t factor_host_bytes, float* delta,
+                   std::size_t delta_bytes, void* ws, std::size_t ws_bytes, void* out, bool out_half,
+                   cudaStream_t stream) {
+  static const bool enabled = [] {
+    const char* v = std::getenv("TELA_FP8_FOLD_FAST");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  if (!enabled) return false;
+  if (!codes || !row_scales || !out || !delta || !factor_dev || rows <= 0 || cols <= 0) return false;
+  if (factors.empty()) return false;
+  const std::size_t delta_need = std::size_t(rows) * std::size_t(cols) * sizeof(float);
+  if (delta_bytes < delta_need) return false;
+
+  struct FactorRange {
+    std::uintptr_t begin = 0, end = 0;
+  };
+  std::vector<FactorRange> ranges;
+  ranges.reserve(factors.size() * 2);
+  for (const Factors& f : factors) {
+    if (f.kind != AdapterKind::lora || f.dora_scale != nullptr || f.row_offset != 0 || f.out_rows != rows)
+      return false;
+    if (f.scale == 0.f || f.lora.rank <= 0 || !f.lora.a || !f.lora.b) return false;
+    // cuBLASLt FP16 Tensor Core GEMM requires K (the LoRA rank) aligned to 8.
+    if ((f.lora.rank & 7) != 0) return false;
+    const std::size_t a_count = std::size_t(f.lora.rank) * std::size_t(cols);
+    const std::size_t b_count = std::size_t(rows) * std::size_t(f.lora.rank);
+    const auto dev_begin = reinterpret_cast<std::uintptr_t>(factor_dev);
+    const auto dev_end = dev_begin + factor_dev_bytes;
+    const auto a_ptr = reinterpret_cast<std::uintptr_t>(f.lora.a);
+    const auto b_ptr = reinterpret_cast<std::uintptr_t>(f.lora.b);
+    const std::size_t a_bytes = a_count * sizeof(__nv_bfloat16);
+    const std::size_t b_bytes = b_count * sizeof(__nv_bfloat16);
+    if (a_ptr < dev_begin || a_ptr + a_bytes > dev_end || b_ptr < dev_begin || b_ptr + b_bytes > dev_end)
+      return false;
+    ranges.push_back({a_ptr, a_ptr + a_bytes});
+    ranges.push_back({b_ptr, b_ptr + b_bytes});
+  }
+  // In-place BF16 -> FP16 conversion below must never touch a range twice.
+  std::sort(ranges.begin(), ranges.end(),
+            [](const FactorRange& a, const FactorRange& b) { return a.begin < b.begin; });
+  for (std::size_t i = 1; i < ranges.size(); ++i)
+    if (ranges[i].begin < ranges[i - 1].end) return false;
+
+  const auto to_f16 = [&](const auto* ptr, std::size_t count) {
+    auto* mutable_ptr = const_cast<__nv_bfloat16*>(reinterpret_cast<const __nv_bfloat16*>(ptr));
+    bf16_to_f16_inplace_kernel<<<static_cast<unsigned>((count + k_threads - 1) / k_threads), k_threads, 0, stream>>>(
+        mutable_ptr, count);
+    CUDA_CHECK(cudaGetLastError());
+  };
+  // BF16 -> FP16 is lossless for the normal LoRA magnitude range while letting
+  // V100's native FP16 Tensor Cores compute B @ A with FP32 accumulation.
+  for (const Factors& f : factors) {
+    to_f16(f.lora.a, std::size_t(f.lora.rank) * std::size_t(cols));
+    to_f16(f.lora.b, std::size_t(rows) * std::size_t(f.lora.rank));
+  }
+
+  // Row-major delta[rows, cols] = sum_i scale_i * B_i[rows, rank_i] * A_i[rank_i, cols].
+  // DenseGemm expects column-major views:
+  //   W = A_col [cols, rank] (trans_w=false),
+  //   X = B_col [rank, rows] (trans_x=false),
+  //   Y = delta_col [cols, rows] (same memory as row-major delta[rows, cols]).
+  // Subsequent LoRA factors accumulate into the same FP32 delta buffer.
+  bool first = true;
+  for (const Factors& f : factors) {
+    linear::DenseGemm g{};
+    g.w = f.lora.a;
+    g.x = f.lora.b;
+    g.y = delta;
+    g.m = rows;
+    g.n = cols;
+    g.k = f.lora.rank;
+    g.ab_type = CUDA_R_16F;
+    g.cd_type = CUDA_R_32F;
+    g.compute = CUBLAS_COMPUTE_32F;
+    g.alpha = f.scale;
+    g.beta = first ? 0.f : 1.f;
+    g.ldw = cols;
+    g.ldx = f.lora.rank;
+    g.ldy = cols;
+    g.min_align = 16;
+    g.workspace = ws;
+    g.workspace_bytes = ws_bytes;
+    g.trans_w = false;
+    g.trans_x = false;
+    if (!linear::try_dense_gemm(g, stream)) {
+      // Restore the original BF16 factor bytes so the caller's exact FP32 fold
+      // fallback still works unchanged.
+      if (factor_host_backup && factor_host_bytes > 0)
+        CUDA_CHECK(cudaMemcpyAsync(factor_dev, factor_host_backup, factor_host_bytes, cudaMemcpyHostToDevice, stream));
+      return false;
+    }
+    first = false;
+  }
+
+  linear::Weight fw{};
+  fw.codes = const_cast<std::uint8_t*>(codes);
+  fw.scale = const_cast<float*>(row_scales);
+  fw.rows = rows;
+  fw.cols = cols;
+  fw.codes_fp8 = true;
+  if (out_half)
+    linear::fp8_dequantize_weight_add_half(fw, delta, reinterpret_cast<__half*>(out), stream);
+  else
+    linear::fp8_dequantize_weight_add_bf16(fw, delta, reinterpret_cast<__nv_bfloat16*>(out), stream);
+  return true;
 }
 
 std::uint32_t seed_of(std::string_view key) {

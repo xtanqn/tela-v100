@@ -141,6 +141,11 @@ void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t 
 void fp8_dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 void fp8_dequantize_weight_half(const Weight& w, __half* out, cudaStream_t stream);
 void fp8_dequantize_weight_bf16(const Weight& w, __nv_bfloat16* out, cudaStream_t stream);
+// Fused FP8 dequantize + add an already-scaled FP32 LoRA delta + write
+// half/bf16. Used only by the FP8 resident + :fold LoRA path; the plain INT8
+// loader never calls this.
+void fp8_dequantize_weight_add_half(const Weight& w, const float* delta, __half* out, cudaStream_t stream);
+void fp8_dequantize_weight_add_bf16(const Weight& w, const float* delta, __nv_bfloat16* out, cudaStream_t stream);
 void fp8_quantize_weight(const float* w, const Weight& out, cudaStream_t stream);
 void convert_f32_to_f16(const float* src, __half* dst, std::size_t count, cudaStream_t stream);
 void convert_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);

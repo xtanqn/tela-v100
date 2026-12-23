@@ -2257,10 +2257,19 @@ void Decoder::release_gpu() const noexcept {
 }
 
 bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
-  constexpr std::string_view k_probe_key = "decoder.transformer_blocks.0.attn.to_qkv.weight";
-  if (!st.has(k_probe_key)) return false;
-  const Dtype dt = st.at(k_probe_key).dtype;
-  return dt == Dtype::f16 || dt == Dtype::bf16 || dt == Dtype::f32;
+  // Standard 36-layer VAE checkpoints use decoder.transformer_blocks.*;
+  // the 24-layer SolVAE checkpoints use decoder.blocks.*. Both layouts share
+  // the same per-block tensors, so probe either key before rejecting auto-detect.
+  constexpr std::string_view k_probe_keys[] = {
+      "decoder.transformer_blocks.0.attn.to_qkv.weight",
+      "decoder.blocks.0.attn.to_qkv.weight",
+  };
+  for (const std::string_view key : k_probe_keys) {
+    if (!st.has(key)) continue;
+    const Dtype dt = st.at(key).dtype;
+    return dt == Dtype::f16 || dt == Dtype::bf16 || dt == Dtype::f32;
+  }
+  return false;
 }
 
 int Decoder::output_frames(int latent_t) {

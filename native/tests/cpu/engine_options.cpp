@@ -549,9 +549,9 @@ TEST_NOINLINE void test_vae_fp16_decode_options() {
     check::ScratchDir scratch("engine_options_vae_probe");
     const fs::path vae_dir = scratch.dir / "vae";
     fs::create_directories(vae_dir);
-    auto write_probe_vae = [](const fs::path& dst, const char* dtype, std::size_t nbytes) {
+    auto write_probe_vae = [](const fs::path& dst, const char* key, const char* dtype, std::size_t nbytes) {
       const std::string hdr =
-          std::string(R"({"decoder.transformer_blocks.0.attn.to_qkv.weight":{"dtype":")") + dtype +
+          std::string("{\"") + key + R"(":{"dtype":")" + dtype +
           R"(","shape":[2,2],"data_offsets":[0,)" + std::to_string(nbytes) + "]}}";
       const std::uint64_t hlen = hdr.size();
       std::ofstream out(dst, std::ios::binary);
@@ -560,10 +560,14 @@ TEST_NOINLINE void test_vae_fp16_decode_options() {
       const std::vector<char> zeros(nbytes, 0);
       out.write(zeros.data(), std::streamsize(zeros.size()));
     };
+    const char* const standard_key = "decoder.transformer_blocks.0.attn.to_qkv.weight";
+    const char* const sol_key = "decoder.blocks.0.attn.to_qkv.weight";
     const fs::path fp16_path = vae_dir / "custom_fp16_vae.safetensors";
     const fs::path int8_path = vae_dir / "custom_int8_vae.safetensors";
-    write_probe_vae(fp16_path, "F16", 8);
-    write_probe_vae(int8_path, "I8", 4);
+    const fs::path sol_fp16_path = vae_dir / "custom_sol_fp16_vae.safetensors";
+    write_probe_vae(fp16_path, standard_key, "F16", 8);
+    write_probe_vae(int8_path, standard_key, "I8", 4);
+    write_probe_vae(sol_fp16_path, sol_key, "F16", 8);
     const tela::parse::ModelRoot root{scratch.dir, "test"};
 
     model::Options auto_fp16 = parse({"video-vae-decode=" + tela::parse::utf8_from_path(fp16_path)});
@@ -585,6 +589,17 @@ TEST_NOINLINE void test_vae_fp16_decode_options() {
     model::resolve_vae_paths(fp16_then_int8, std::span(&root, 1), false, false);
     require(fp16_then_int8.vae_decode_precision == tela::vae::DecodePrecision::int8,
             "--quant vae-video-dec=fp16 --video-vae-decode <int8> re-probes to int8");
+
+    model::Options sol_auto = parse({"video-vae-decode=" + tela::parse::utf8_from_path(sol_fp16_path)});
+    model::resolve_vae_paths(sol_auto, std::span(&root, 1), false, false);
+    require(sol_auto.vae_decode_precision == tela::vae::DecodePrecision::fp16,
+            "resolve_vae_paths auto-detects SolVAE decoder.blocks.* F16 checkpoint");
+
+    model::Options fp16_then_sol =
+        parse({"quant=vae-video-dec=fp16", "video-vae-decode=" + tela::parse::utf8_from_path(sol_fp16_path)});
+    model::resolve_vae_paths(fp16_then_sol, std::span(&root, 1), false, false);
+    require(fp16_then_sol.vae_decode_precision == tela::vae::DecodePrecision::fp16,
+            "--quant vae-video-dec=fp16 before SolVAE path re-probes back to fp16");
   }
 }
 

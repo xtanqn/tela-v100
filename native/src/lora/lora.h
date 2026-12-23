@@ -236,6 +236,16 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
           void* scratch = nullptr, std::size_t scratch_bytes = 0);
+// Strictly FP8-resident fast path: for standard LoRA factors, compute the
+// summed scaled delta with FP16 Tensor Cores (FP32 output) and fuse the FP8
+// dequantize + delta add + FP16/BF16 store. Returns false (restoring the
+// device factors from `factor_host_backup`) when any factor is unsupported,
+// so the caller can fall back to the exact generic fold.
+bool fold_fp8_fast(const std::uint8_t* codes, const float* row_scales, int rows, int cols,
+                   std::span<const Factors> factors, std::byte* factor_dev, std::size_t factor_dev_bytes,
+                   const std::byte* factor_host_backup, std::size_t factor_host_bytes, float* delta,
+                   std::size_t delta_bytes, void* ws, std::size_t ws_bytes, void* out, bool out_half,
+                   cudaStream_t stream);
 std::uint32_t seed_of(std::string_view key);
 
 inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
