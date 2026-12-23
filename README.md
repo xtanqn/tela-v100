@@ -1,3 +1,6 @@
+> [!WARNING]
+> **这是非官方 V100 / sm70 定制分支 `tela-v100`**，基于上游 `sfumato-ai/tela` v0.5.25，仅针对 Tesla V100（sm70 / CUDA 12.8）构建与验证。详见 [README-V100.md](README-V100.md)，许可沿用 [BUSL-1.1](LICENSE)。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
