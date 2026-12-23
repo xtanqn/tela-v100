@@ -53,6 +53,13 @@ struct DenseCtx {
   float* lagged_k_mean = nullptr;
   float* lagged_v_peak = nullptr;
   float* v_peak_next = nullptr;
+  // sm70 native FP16 chunked Sol-Attn path (requires TELA_SOLATTN and cc == 70).
+  bool sm70_f16 = false;
+  __half* q_f16 = nullptr;
+  __half* k_f16 = nullptr;
+  __half* v_f16 = nullptr;
+  __half* o_f16 = nullptr;
+  int o_f16_heads = 0;
 };
 
 DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagged, void* workspace,

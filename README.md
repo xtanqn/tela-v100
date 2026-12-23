@@ -20,11 +20,14 @@
 ## V100 专属优化
 
 - **原生 sm70 内核**：`-DCMAKE_CUDA_ARCHITECTURES=70`，启用 `TELA_SOLATTN=ON`（sm70 SolAttn 稀疏注意力）与 `TELA_VAE_FA2SM70=ON`（FA2 sm70 VAE 注意力）；V100 默认 `dense=sol, sparse=sol`，无需再显式传 `--quant attn-dense=sol`。`--spark on` 在默认 Sol 下被绕过并告警，显式 Spark 走软件模拟 INT8 MMA（明显慢于 Sol，不推荐）。
+
+> **English summary:** This branch also adds native INT8 / W8A16 (`--quant dit=int8`): 1-byte INT8 weights stay resident in VRAM (~18.1 GiB), cast online to FP16, and run via `cuBLASLtMatmul` on Volta FP16 Tensor Cores. The chunked attention path now uses a BSHD sm70 Sol-Attn / dense CSR implementation so `qkv_chunk` no longer corrupts `dit=int8` renders. Legacy `dit=bf16` and FP8 resident paths are bit-exact unchanged; `TELA_SM70_INT8_TC=0` and `TELA_SM70_ATTN=off` provide rollbacks.
 - **FP8 检查点常驻 + 快速 fold（本分支核心）**：
   - 自动识别 FP8 检查点，DiT 块权重以 1-byte FP8 常驻主机内存，按块用到时反量化到 FP16，不把 20 GB FP8 文件整体展开成 38 GB FP16 缓存；
   - `fold_fp8_fast`：严格 FP8 路径使用 V100 原生 FP16 Tensor Core（FP32 累加）计算 LoRA delta，并由融合 kernel 一步完成 FP8 反量化 + delta 相加 + FP16/BF16 写出，支持多 LoRA 的 delta 累加；DoRA / LoHa / LoKr / row slice 等整体回退原精确 FP32 fold；
   - **严格隔离**：INT8 与通用 `lora::fold` 默认行为完全不变；`TELA_FP8_FOLD_FAST=0` 可关闭快速路径做逐位 A/B。
 - **V100 数值与显存适配**：FP16Safe（FP32 残差 + FP16 Tensor Core）、非 Sol attention 的 FP16↔BF16 dtype 桥接、LiteCa 接入 FP16Safe、SolVAE `is_float_checkpoint` 兼容 `decoder.blocks.*` 命名。
+- **原生 INT8 / W8A16 与分块 Sol-Attn**：`--quant dit=int8` 保留 1-byte INT8 权重常驻显存（约 18.1 GiB），在线向量化 INT8→FP16 后由 `cuBLASLtMatmul(CUDA_R_16F, CUBLAS_COMPUTE_32F)` 走 Volta FP16 Tensor Core；`chunked.cu` 增加 BSHD 布局的 sm70 Sol-Attn / 稠密 CSR 分块注意力路径，修复 `dit=int8` 下 `qkv_chunk` 的画质崩坏。旧 `dit=bf16` 与 FP8 常驻路径逐位不变；`TELA_SM70_INT8_TC=0` 回退旧 `dp4a`，`TELA_SM70_ATTN=off` 回退旧分块路径。
 
 ## 实机验证（Tesla V100-SXM2-16GB）
 

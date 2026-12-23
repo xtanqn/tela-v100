@@ -4,6 +4,7 @@
 #include "kernels/attn/spark/layout.cuh"
 #include "kernels/attn/spark/reblock.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include "core/check.h"
@@ -12,7 +13,16 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#if defined(TELA_HAVE_SOLATTN)
+#include "kernels/attn/attn.h"
+#include "solattn_route.h"
+#include "solattn_sparse.h"
+#endif
+
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -944,7 +954,221 @@ void launch_spark_consume(const SparkCtx& ctx, const QkvChunkView& src, int star
 
 }
 
+#if defined(TELA_HAVE_SOLATTN)
+namespace {
+
+enum class Sm70ChunkedAttnMode : std::uint8_t { off, dense, sparse };
+
+Sm70ChunkedAttnMode sm70_chunked_attn_mode() {
+  static const Sm70ChunkedAttnMode mode = [] {
+    const char* s = std::getenv("TELA_SM70_ATTN");
+    if (!s || !*s) return Sm70ChunkedAttnMode::sparse;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0)
+      return Sm70ChunkedAttnMode::off;
+    if (std::strcmp(s, "dense") == 0 || std::strcmp(s, "fa2") == 0) return Sm70ChunkedAttnMode::dense;
+    return Sm70ChunkedAttnMode::sparse;
+  }();
+  return mode;
+}
+
+float sm70_sol_tau() {
+  static const float val = [] {
+    const char* s = std::getenv("TELA_SOL_TAU");
+    if (!s || !*s) return 0.75f;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    return (end != s && std::isfinite(v) && v >= 0.f) ? v : 0.75f;
+  }();
+  return val;
+}
+
+int sm70_sol_topk() {
+  static const int val = [] {
+    const char* s = std::getenv("TELA_SOL_TOPK");
+    if (!s || !*s) return 32;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end != s && v >= 1 && v <= 4096) ? int(v) : 32;
+  }();
+  return val;
+}
+
+bool sm70_chunked_enabled(int rows) {
+  return tela::kernels::device_cc() == 70 && sm70_chunked_attn_mode() != Sm70ChunkedAttnMode::off &&
+         rows > 0 && rows <= 524288;
+}
+
+// Our solattn sparse kernel uses BSHD [rows, heads, head_dim] with row_stride = heads * head_dim.
+// Keep all heads in one contiguous slice so the stride matches exactly (no head slicing).
+int sm70_o_slice_heads(int rows, int heads) {
+  (void)rows;
+  return heads;
+}
+
+__device__ __forceinline__ __half2 sm70_clamp_f2_to_h2(float a, float b) {
+  a = isfinite(a) ? fmaxf(-65504.f, fminf(65504.f, a)) : 0.f;
+  b = isfinite(b) ? fmaxf(-65504.f, fminf(65504.f, b)) : 0.f;
+  return __floats2half2_rn(a, b);
+}
+
+__global__ void __launch_bounds__(128)
+    sm70_chunked_consume_chunk_kernel(QkvChunkView qkv, const __nv_bfloat16* __restrict__ q_norm,
+                                      const __nv_bfloat16* __restrict__ k_norm, const __nv_bfloat16* __restrict__ rope,
+                                      float eps, int chunk_r0, int chunk_len, int rows, int queries, int heads,
+                                      __half* __restrict__ q_f16, __half* __restrict__ k_f16,
+                                      __half* __restrict__ v_f16) {
+  const int warp_id = (int(blockIdx.x) << 2) + (int(threadIdx.x) >> 5);
+  const int lane = int(threadIdx.x) & 31;
+  const int total = chunk_len * heads;
+  if (warp_id >= total) return;
+  const int h = warp_id / chunk_len;
+  const int local_r = warp_id - h * chunk_len;
+  const int e = chunk_r0 + local_r;
+  if (e >= rows) return;
+  const std::size_t dst_off = (std::size_t(e) * heads + h) * head_dim + 4 * lane;
+
+  if (e < queries) {
+    float qx[4];
+    load_chunk_qk(qkv.q, qkv.row_stride, local_r, e, h, q_norm, rope, eps, lane, qx);
+    *reinterpret_cast<__half2*>(q_f16 + dst_off + 0) = sm70_clamp_f2_to_h2(qx[0], qx[1]);
+    *reinterpret_cast<__half2*>(q_f16 + dst_off + 2) = sm70_clamp_f2_to_h2(qx[2], qx[3]);
+  }
+  float kx[4], vx[4];
+  load_chunk_qk(qkv.k, qkv.row_stride, local_r, e, h, k_norm, rope, eps, lane, kx);
+  unpack_bf16x4(*reinterpret_cast<const uint2*>(qkv.v + std::size_t(local_r) * qkv.row_stride +
+                                                std::size_t(h) * head_dim + 4 * lane),
+                vx);
+  *reinterpret_cast<__half2*>(k_f16 + dst_off + 0) = sm70_clamp_f2_to_h2(kx[0], kx[1]);
+  *reinterpret_cast<__half2*>(k_f16 + dst_off + 2) = sm70_clamp_f2_to_h2(kx[2], kx[3]);
+  *reinterpret_cast<__half2*>(v_f16 + dst_off + 0) = sm70_clamp_f2_to_h2(vx[0], vx[1]);
+  *reinterpret_cast<__half2*>(v_f16 + dst_off + 2) = sm70_clamp_f2_to_h2(vx[2], vx[3]);
+}
+
+__global__ void __launch_bounds__(128)
+    sm70_chunked_consume_tail_kernel(const std::int8_t* __restrict__ tail_base, int queries, int reusable, int rows,
+                                     int heads, int total_heads, int head_offset, __half* __restrict__ k_f16,
+                                     __half* __restrict__ v_f16) {
+  const int warp_id = (int(blockIdx.x) << 2) + (int(threadIdx.x) >> 5);
+  const int lane = int(threadIdx.x) & 31;
+  const int total = reusable * heads;
+  if (warp_id >= total) return;
+  const int h = warp_id / reusable;
+  const int local_r = warp_id - h * reusable;
+  const int e = queries + local_r;
+  if (e >= rows) return;
+  const std::size_t tail_rh = std::size_t(reusable) * total_heads;
+  const std::size_t tail_row = std::size_t(local_r) * total_heads + (head_offset + h);
+  float kx[4], vx[4];
+  load_reuse_kv_part(tail_base, tail_rh, tail_row, 0, lane, kx);
+  load_reuse_kv_part(tail_base, tail_rh, tail_row, 1, lane, vx);
+  const std::size_t dst_off = (std::size_t(e) * heads + h) * head_dim + 4 * lane;
+  *reinterpret_cast<__half2*>(k_f16 + dst_off + 0) = sm70_clamp_f2_to_h2(kx[0], kx[1]);
+  *reinterpret_cast<__half2*>(k_f16 + dst_off + 2) = sm70_clamp_f2_to_h2(kx[2], kx[3]);
+  *reinterpret_cast<__half2*>(v_f16 + dst_off + 0) = sm70_clamp_f2_to_h2(vx[0], vx[1]);
+  *reinterpret_cast<__half2*>(v_f16 + dst_off + 2) = sm70_clamp_f2_to_h2(vx[2], vx[3]);
+}
+
+__global__ void __launch_bounds__(128)
+    sm70_chunked_out_bhsd_f16_to_bf16(const __half* __restrict__ in_f16, __nv_bfloat16* __restrict__ out_bf16,
+                                      int nq, int kv_rows, int hc, int h0, int eff_out_heads) {
+  const int warp_id = (int(blockIdx.x) << 2) + (int(threadIdx.x) >> 5);
+  const int lane = int(threadIdx.x) & 31;
+  const int total = nq * hc;
+  if (warp_id >= total) return;
+  const int h = warp_id / nq;
+  const int e = warp_id - h * nq;
+  const std::size_t in_off = (std::size_t(e) * eff_out_heads + (h0 + h)) * head_dim + 4 * lane;
+  const std::size_t out_off = (std::size_t(e) * eff_out_heads + (h0 + h)) * head_dim + 4 * lane;
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(in_f16 + in_off + 0));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(in_f16 + in_off + 2));
+  *reinterpret_cast<__nv_bfloat162*>(out_bf16 + out_off + 0) = __floats2bfloat162_rn(a.x, a.y);
+  *reinterpret_cast<__nv_bfloat162*>(out_bf16 + out_off + 2) = __floats2bfloat162_rn(b.x, b.y);
+}
+
+__global__ void sm70_chunked_dense_csr_kernel(int* block_count, int* block_offset, int* column_count,
+                                              int* column_index, int heads, int nb) {
+  const int total = heads * nb;
+  const int idx = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int h = idx / nb, j = idx - h * nb;
+  block_count[idx] = nb;
+  block_offset[idx * nb + j] = j * 64;
+  column_count[idx] = 1;
+  column_index[idx] = 0;
+}
+
+// Sparse Sol-Attn on already-prepared BHSD fp16 q/k/v slices (head-major, b=1).
+// Mirrors attn_sol.cu::attend_sol from after prep_qkv, skipping duplicate prep.
+void sm70_chunked_sol_fwd(const __half* q, const __half* k, const __half* v, __half* out, int hc, int queries,
+                          int rows, void* route_ws, std::size_t route_ws_bytes, cudaStream_t stream) {
+  const int nb = solattn::route_num_blocks(rows);
+  const std::size_t width = std::size_t(rows) * hc * head_dim;
+  const std::size_t h_nb = std::size_t(hc) * nb;
+  char* base = static_cast<char*>(route_ws);
+  int* block_count = reinterpret_cast<int*>(base);
+  base += h_nb * sizeof(int);
+  int* block_offset = reinterpret_cast<int*>(base);
+  base += h_nb * nb * sizeof(int);
+  int* column_count = reinterpret_cast<int*>(base);
+  base += h_nb * sizeof(int);
+  int* column_index = reinterpret_cast<int*>(base);
+  base += h_nb * sizeof(int);
+  float* lse = reinterpret_cast<float*>(base);
+  base += std::size_t(hc) * rows * sizeof(float);
+  int* dcu = reinterpret_cast<int*>(base);
+  base += 2 * sizeof(int);
+  void* scratch = base;
+  const std::size_t scratch_bytes =
+      route_ws_bytes - std::size_t(base - static_cast<char*>(route_ws));
+
+  solattn::RouteParams rp{};
+  rp.q = q;
+  rp.k = k;
+  rp.S = rows;
+  rp.H = hc;
+  rp.D = head_dim;
+  rp.tau = sm70_sol_tau();
+  rp.neighbor = 1;
+  rp.sink_block_begin = 0;
+  rp.sink_block_end = 0;
+  rp.sink_tokens = 1024;
+  rp.topk_k = sm70_sol_topk();
+  rp.dense = false;
+  solattn::RouteOutputs ro{};
+  ro.block_count = block_count;
+  ro.block_offset = block_offset;
+  ro.column_count = column_count;
+  ro.column_index = column_index;
+  ro.num_rows = nb;
+  ro.nnz_s = nb;
+  ro.nnz_v = 1;
+  solattn::route_build(rp, ro, scratch, scratch_bytes, stream);
+  int cu[2] = {0, rows};
+  if (cudaMemcpyAsync(dcu, cu, sizeof(cu), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+    throw std::runtime_error("sm70 chunked sol: cu_seqlens upload failed");
+  solattn::mha_varlen_fwd_sparse(q, k, v, out, lse, dcu, dcu, block_count, block_offset, column_count, column_index,
+                                 1, hc, queries, rows, queries, rows, nb, nb, 1,
+                                 1.f / std::sqrt(float(head_dim)), stream);
+  CUDA_CHECK(cudaGetLastError());
+  (void)width;
+}
+
+}  // namespace
+#endif  // TELA_HAVE_SOLATTN
+
 std::size_t dense_workspace_bytes(Path path, int rows, int heads, bool unaliased) {
+#if defined(TELA_HAVE_SOLATTN)
+  if (sm70_chunked_enabled(rows) && heads > 0) {
+    const std::size_t q_bytes = round_up(std::size_t(heads) * rows * head_dim * sizeof(__half), 256);
+    const std::size_t o_bytes = round_up(std::size_t(sm70_o_slice_heads(rows, heads)) * rows * head_dim * sizeof(__half), 256);
+    const int nb = (rows + 63) / 64;
+    const std::size_t route_bytes =
+        solattn::route_scratch_bytes(rows, sm70_o_slice_heads(rows, heads), head_dim) + 16 +
+        std::size_t(sm70_o_slice_heads(rows, heads)) * nb * (nb + 3) * sizeof(int) +
+        std::size_t(sm70_o_slice_heads(rows, heads)) * rows * sizeof(float) + 2 * sizeof(int);
+    return 3 * q_bytes + o_bytes + round_up(route_bytes, 256);
+  }
+#endif
   const std::size_t base = round_up(dense_bytes(path, rows, heads), 256);
   const std::size_t q_bytes = round_up(std::size_t(heads) * rows * head_dim, 256);
   const std::size_t qs_bytes = round_up(std::size_t(heads) * rows * sizeof(float), 256);
@@ -991,6 +1215,30 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, __nv_bfloat16* attn_buf,
                      float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream,
                      bool unaliased, int total_heads, int head_offset) {
+#if defined(TELA_HAVE_SOLATTN)
+  if (sm70_chunked_enabled(rows) && heads > 0 && (reinterpret_cast<std::uintptr_t>(workspace) & 15) == 0) {
+    const std::size_t q_bytes = round_up(std::size_t(heads) * rows * head_dim * sizeof(__half), 256);
+    char* ws = static_cast<char*>(workspace);
+    DenseCtx ctx{};
+    ctx.path = path;
+    ctx.rows = rows;
+    ctx.queries = queries;
+    ctx.heads = heads;
+    ctx.total_heads = total_heads > 0 ? total_heads : heads;
+    ctx.head_offset = head_offset;
+    ctx.q_norm = q_norm;
+    ctx.k_norm = k_norm;
+    ctx.rope = rope;
+    ctx.eps = eps;
+    ctx.sm70_f16 = true;
+    ctx.q_f16 = reinterpret_cast<__half*>(ws);
+    ctx.k_f16 = reinterpret_cast<__half*>(ws + q_bytes);
+    ctx.v_f16 = reinterpret_cast<__half*>(ws + 2 * q_bytes);
+    ctx.o_f16 = reinterpret_cast<__half*>(ws + 3 * q_bytes);
+    ctx.o_f16_heads = sm70_o_slice_heads(rows, heads);
+    return ctx;
+  }
+#endif
   const bool reuse_kv_stats = has_lagged && is_8bit(path);
   const int eff_total = total_heads > 0 ? total_heads : heads;
   DenseCtx ctx{
@@ -1021,6 +1269,16 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
 void dense_consume_chunk(const DenseCtx& ctx, const QkvChunkView& qkv, int chunk_r0, int chunk_len,
                          cudaStream_t stream) {
   if (chunk_len <= 0) return;
+#if defined(TELA_HAVE_SOLATTN)
+  if (ctx.sm70_f16) {
+    const int warps_n = chunk_len * ctx.heads;
+    sm70_chunked_consume_chunk_kernel<<<div_up(warps_n, 4), 128, 0, stream>>>(
+        qkv, ctx.q_norm, ctx.k_norm, ctx.rope, ctx.eps, chunk_r0, chunk_len, ctx.rows, ctx.queries, ctx.heads,
+        ctx.q_f16, ctx.k_f16, ctx.v_f16);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+#endif
   if (chunk_r0 == 0 && !ctx.reuse_kv_stats) {
     const int n_tiles = div_up(chunk_len, tile);
     const bool pdl = tela::kernels::device_supports_pdl();
@@ -1036,11 +1294,71 @@ void dense_consume_chunk(const DenseCtx& ctx, const QkvChunkView& qkv, int chunk
 void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream) {
   const int reusable = ctx.rows - ctx.queries;
   if (reusable <= 0) return;
+#if defined(TELA_HAVE_SOLATTN)
+  if (ctx.sm70_f16) {
+    const int warps_n = reusable * ctx.heads;
+    sm70_chunked_consume_tail_kernel<<<div_up(warps_n, 4), 128, 0, stream>>>(
+        reinterpret_cast<const std::int8_t*>(reuse_kv), ctx.queries, reusable, ctx.rows, ctx.heads, ctx.total_heads,
+        ctx.head_offset, ctx.k_f16, ctx.v_f16);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+#endif
   launch_dense_scatter<true>(ctx, QkvChunkView{reuse_kv, nullptr, nullptr, 0}, ctx.queries, reusable, stream);
 }
 
 void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
   const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
+#if defined(TELA_HAVE_SOLATTN)
+  if (ctx.sm70_f16) {
+    if (ctx.queries <= 0 || ctx.rows <= 0) return;
+    // Route workspace starts immediately after q/k/v/o fp16 slices (dense_workspace_bytes layout).
+    const std::size_t q_bytes = round_up(std::size_t(ctx.heads) * ctx.rows * head_dim * sizeof(__half), 256);
+    char* ws = reinterpret_cast<char*>(ctx.q_f16) + 4 * q_bytes;
+    const std::size_t route_ws_bytes = dense_workspace_bytes(ctx.path, ctx.rows, ctx.heads, false) - 4 * q_bytes;
+    const Sm70ChunkedAttnMode mode = sm70_chunked_attn_mode();
+    const int topk = sm70_sol_topk();
+    const int n_blocks = (ctx.rows + 63) / 64;
+    const bool use_sparse = (mode == Sm70ChunkedAttnMode::sparse) && (ctx.queries == ctx.rows) && (n_blocks > topk);
+    for (int h0 = 0; h0 < ctx.heads; h0 += ctx.o_f16_heads) {
+      const int hc = std::min(ctx.o_f16_heads, ctx.heads - h0);
+      const __half* q = ctx.q_f16 + std::size_t(h0) * head_dim;
+      const __half* k = ctx.k_f16 + std::size_t(h0) * head_dim;
+      const __half* v = ctx.v_f16 + std::size_t(h0) * head_dim;
+      if (use_sparse) {
+        sm70_chunked_sol_fwd(q, k, v, ctx.o_f16, hc, ctx.queries, ctx.rows, ws, route_ws_bytes, stream);
+      } else {
+        // Dense FP16 attention on already prepared BHSD slices via the same solattn sparse kernel
+        // with a full-block CSR (every key block selected), avoiding a separate FA2 static library.
+        const int nb = solattn::route_num_blocks(ctx.rows);
+        const std::size_t h_nb = std::size_t(hc) * nb;
+        int* block_count = reinterpret_cast<int*>(ws);
+        int* block_offset = reinterpret_cast<int*>(ws + h_nb * sizeof(int));
+        int* column_count = reinterpret_cast<int*>(ws + h_nb * sizeof(int) + h_nb * nb * sizeof(int));
+        int* column_index = reinterpret_cast<int*>(ws + 2 * h_nb * sizeof(int) + h_nb * nb * sizeof(int));
+        float* lse = reinterpret_cast<float*>(ws + 2 * h_nb * sizeof(int) + h_nb * nb * sizeof(int) +
+                                              2 * h_nb * sizeof(int));
+        int* dcu = reinterpret_cast<int*>(lse + std::size_t(hc) * ctx.rows);
+        // Build dense CSR on device: block_count=nb, block_offset[j]=j*64, column_count=1, column_index=0.
+        sm70_chunked_dense_csr_kernel<<<div_up(h_nb * nb, 128), 128, 0, stream>>>(block_count, block_offset,
+                                                                                  column_count, column_index, hc, nb);
+        int cu[2] = {0, ctx.rows};
+        if (cudaMemcpyAsync(dcu, cu, sizeof(cu), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+          throw std::runtime_error("sm70 chunked dense: cu_seqlens upload failed");
+        solattn::mha_varlen_fwd_sparse(q, k, v, ctx.o_f16, lse, dcu, dcu,
+                                       block_count, block_offset, column_count, column_index,
+                                       1, hc, ctx.queries, ctx.rows, ctx.queries, ctx.rows, nb, nb, 1,
+                                       1.f / std::sqrt(float(head_dim)), stream);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      const int out_warps = ctx.queries * hc;
+      sm70_chunked_out_bhsd_f16_to_bf16<<<div_up(out_warps, 4), 128, 0, stream>>>(
+          ctx.o_f16, out, ctx.queries, ctx.rows, hc, h0, eff_out_heads);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    return;
+  }
+#endif
   const bool pdl = tela::kernels::device_supports_pdl();
   if (ctx.rows < ctx.tiles * tile) {
     dispatch_dense_path(ctx.path, [&](auto tag) {

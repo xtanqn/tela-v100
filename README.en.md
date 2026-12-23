@@ -25,6 +25,7 @@ After extraction, `bin\tela.exe --version` should print `sfumato tela 0.5.25 (ab
   - `fold_fp8_fast`: the strict FP8 path computes LoRA deltas with native V100 FP16 Tensor Cores (FP32 accumulation) and uses a fused kernel to perform FP8 dequantization + delta addition + FP16/BF16 output in one pass, supporting multi-LoRA delta accumulation. DoRA / LoHa / LoKr / row slices fall back to the exact FP32 fold.
   - **Strict isolation**: INT8 and the generic `lora::fold` default behavior are unchanged; set `TELA_FP8_FOLD_FAST=0` to disable the fast path for bit-exact A/B comparison.
 - **V100 numerical and memory adaptations**: FP16Safe (FP32 residual + FP16 Tensor Core math), FP16↔BF16 dtype bridging for non-Sol attention, LiteCa integration with FP16Safe, and SolVAE `is_float_checkpoint` support for `decoder.blocks.*` naming.
+- **Native INT8 / W8A16 and chunked Sol-Attn**: `--quant dit=int8` keeps 1-byte INT8 weights resident in VRAM (~18.1 GiB), casts online INT8→FP16, and runs `cuBLASLtMatmul(CUDA_R_16F, CUBLAS_COMPUTE_32F)` on Volta FP16 Tensor Cores. `chunked.cu` adds a BSHD sm70 Sol-Attn / dense CSR path, fixing `qkv_chunk` output corruption under `dit=int8`. Legacy `dit=bf16` and FP8 resident paths remain bit-exact unchanged; `TELA_SM70_INT8_TC=0` falls back to `dp4a`, and `TELA_SM70_ATTN=off` restores the old chunked path.
 
 ## Verified on Tesla V100-SXM2-16GB
 

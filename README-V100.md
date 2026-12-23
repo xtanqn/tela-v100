@@ -7,6 +7,7 @@
 - 原生 Volta `sm_70` 构建（CUDA 12.8，`-DCMAKE_CUDA_ARCHITECTURES=70`），集成 `TELA_SOLATTN=ON` 与 `TELA_VAE_FA2SM70=ON`；sm70 默认 `dense=sol, sparse=sol`，`--spark on` 在默认 Sol 下会被绕过并告警。
 - FP8 检查点自动识别与 1-byte 常驻存储 + 按块 FP16 反量化；严格 FP8 路径增加 `fold_fp8_fast`（FP16 Tensor Core delta GEMM + 融合 FP8 反量化加法，支持多 LoRA delta 累加），INT8 与通用 `lora::fold` 默认行为不变；`TELA_FP8_FOLD_FAST=0` 可回退旧精确路径。
 - SolVAE `is_float_checkpoint` 兼容 `decoder.blocks.*` 命名，FP16Safe FP16↔BF16 attention dtype 桥接，LiteCa FP16Safe 接入。
+- **原生 INT8 / W8A16 与分块 Sol-Attn**：`--quant dit=int8` 保留 1-byte INT8 权重常驻显存（约 18.1 GiB），在线向量化 INT8→FP16 后由 `cuBLASLtMatmul(CUDA_R_16F, CUBLAS_COMPUTE_32F)` 走 Volta FP16 Tensor Core；`chunked.cu` 增加 BSHD 布局的 sm70 Sol-Attn / 稠密 CSR 分块注意力路径，修复 `dit=int8` 下 `qkv_chunk` 的画质崩坏。旧 `dit=bf16` 与 FP8 常驻路径逐位不变；`TELA_SM70_INT8_TC=0` 回退旧 `dp4a`，`TELA_SM70_ATTN=off` 回退旧分块路径。
 - 配套客户端：[xtanqn/TelaDesktop-v100](https://github.com/xtanqn/TelaDesktop-v100)（应用版本 0.16.0），支持导入本仓库的官方布局 zip 或作为 `-EngineDir` 输入。
 
 ## 已知限制
@@ -40,5 +41,6 @@ Installation 产物布局对齐官方：`bin/`（`tela.exe`、`tela.dll`、`tela
 | 本仓库 Release | 引擎版本 | 客户端 |
 |---|---|---|
 | `v0.5.25-v100.1` | `0.5.25` (abi v5) | `TelaDesktop-v100 v0.16.0-v100.1` |
+| `v0.5.25-v100.2`（含 W8A16 / 分块修复） | `0.5.25` (abi v5) | `TelaDesktop-v100 v0.16.0-v100.2` |
 
 详细构建、验证、发布流程见 `V100_UPGRADE.md` 与 `E:\Cindy\tela\tela-v100-开源发布文档.md`。

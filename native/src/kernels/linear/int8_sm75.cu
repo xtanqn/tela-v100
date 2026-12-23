@@ -10,7 +10,17 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 
+#include <cublasLt.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
 
 namespace tela::linear::int8_sm75 {
 namespace {
@@ -279,8 +289,273 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
 #endif
 }
 
+
+bool sm70_int8_tc_enabled() {
+  static const bool on = [] {
+    const char* s = std::getenv("TELA_SM70_INT8_TC");
+    if (!s || !*s) return true;
+    return !(std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
+  }();
+  return on;
+}
+
+__global__ void __launch_bounds__(256)
+cast_s8_to_f16_vec4_kernel(const std::int8_t* __restrict__ src, __half* __restrict__ dst, std::size_t n_vec4) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vec4) return;
+  const char4 c = reinterpret_cast<const char4*>(src)[idx];
+  const __half2 h0 = __floats2half2_rn(float(c.x), float(c.y));
+  const __half2 h1 = __floats2half2_rn(float(c.z), float(c.w));
+  __half2* out = reinterpret_cast<__half2*>(dst) + idx * 2;
+  out[0] = h0;
+  out[1] = h1;
+}
+
+__global__ void __launch_bounds__(256)
+sm70_tc_epilogue_plain_kernel(const float* __restrict__ acc, const float* __restrict__ x_scale,
+                              const float* __restrict__ w_scale, const __nv_bfloat16* __restrict__ bias,
+                              __nv_bfloat16* __restrict__ y, int m0, int n0, int mc, int nc, int n_total) {
+  const std::size_t total = std::size_t(mc) * std::size_t(nc);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int r = int(idx / std::size_t(nc));
+  const int c = int(idx - std::size_t(r) * std::size_t(nc));
+  const float b = bias ? __bfloat162float(bias[n0 + c]) : 0.f;
+  const float v = acc[idx] * x_scale[m0 + r] * w_scale[n0 + c] + b;
+  y[std::size_t(m0 + r) * std::size_t(n_total) + std::size_t(n0 + c)] = __float2bfloat16_rn(v);
+}
+
+__global__ void __launch_bounds__(256)
+sm70_tc_epilogue_gate_kernel(const float* __restrict__ acc, const float* __restrict__ x_scale,
+                             const float* __restrict__ w_scale, const __nv_bfloat16* __restrict__ bias,
+                             Gate gate, int m0, int n0, int mc, int nc, int n_total) {
+  const std::size_t total = std::size_t(mc) * std::size_t(nc);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int r = int(idx / std::size_t(nc));
+  const int c = int(idx - std::size_t(r) * std::size_t(nc));
+  const int gr = m0 + r;
+  const int gc = n0 + c;
+  const float b = bias ? __bfloat162float(bias[gc]) : 0.f;
+  const float yv = __bfloat162float(__float2bfloat16_rn(acc[idx] * x_scale[gr] * w_scale[gc] + b));
+  const int h_row = gate.begin + gr;
+  const int mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
+  const float gv = gate.table[std::size_t(mod) * std::size_t(gate.stride) + std::size_t(gc)];
+  __nv_bfloat16* hp = gate.h + std::size_t(h_row) * std::size_t(n_total) + std::size_t(gc);
+  *hp = __float2bfloat16_rn(__bfloat162float(*hp) + yv * gv);
+}
+
+__global__ void __launch_bounds__(256)
+sm70_tc_epilogue_swiglu_kernel(const float* __restrict__ acc_g, const float* __restrict__ acc_u,
+                               const float* __restrict__ x_scale, const float* __restrict__ w_scale,
+                               const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y,
+                               int m0, int n0, int mc, int nc, int h_total) {
+  const std::size_t total = std::size_t(mc) * std::size_t(nc);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int r = int(idx / std::size_t(nc));
+  const int c = int(idx - std::size_t(r) * std::size_t(nc));
+  const int gr = m0 + r;
+  const int gc = n0 + c;
+  const float xs = x_scale[gr];
+  const float bg = bias ? __bfloat162float(bias[gc]) : 0.f;
+  const float bu = bias ? __bfloat162float(bias[h_total + gc]) : 0.f;
+  const float g = acc_g[idx] * xs * w_scale[gc] + bg;
+  const float u = acc_u[idx] * xs * w_scale[h_total + gc] + bu;
+  y[std::size_t(gr) * std::size_t(h_total) + std::size_t(gc)] = __float2bfloat16_rn(swiglu(g, u));
+}
+
+struct TcKey {
+  int dev, m, n, k;
+  bool operator==(const TcKey& o) const noexcept {
+    return dev == o.dev && m == o.m && n == o.n && k == o.k;
+  }
+};
+
+struct TcKeyHash {
+  std::size_t operator()(const TcKey& a) const noexcept {
+    std::size_t h = 0xcbf29ce484222325ull;
+    auto mix = [&](std::uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+    mix(std::uint64_t(a.dev));
+    mix(std::uint64_t(a.m));
+    mix(std::uint64_t(a.n));
+    mix(std::uint64_t(a.k));
+    return h;
+  }
+};
+
+struct TcEntry {
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t aw = nullptr, bx = nullptr, cd = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  bool ok = false;
+  ~TcEntry() {
+    if (cd) cublasLtMatrixLayoutDestroy(cd);
+    if (bx) cublasLtMatrixLayoutDestroy(bx);
+    if (aw) cublasLtMatrixLayoutDestroy(aw);
+    if (op) cublasLtMatmulDescDestroy(op);
+  }
+};
+
+cublasLtHandle_t get_sm70_lt_handle(int dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, cublasLtHandle_t> handles;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = handles.find(dev);
+  if (it != handles.end()) return it->second;
+  cublasLtHandle_t h = nullptr;
+  if (cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
+  handles.emplace(dev, h);
+  return h;
+}
+
+constexpr std::size_t k_sm70_lt_ws_bytes = 16ull << 20;
+
+const TcEntry* get_sm70_tc_entry(cublasLtHandle_t lt, int dev, int mc, int nc, int k) {
+  static std::mutex mu;
+  static std::unordered_map<TcKey, std::unique_ptr<TcEntry>, TcKeyHash> cache;
+  const TcKey key{dev, mc, nc, k};
+  std::lock_guard<std::mutex> lock(mu);
+  if (auto it = cache.find(key); it != cache.end()) return it->second.get();
+
+  auto entry = std::make_unique<TcEntry>();
+  const cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+  if (cublasLtMatmulDescCreate(&entry->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(entry->op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(entry->op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&entry->aw, CUDA_R_16F, k, nc, k) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&entry->bx, CUDA_R_16F, k, mc, k) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&entry->cd, CUDA_R_32F, nc, mc, nc) != CUBLAS_STATUS_SUCCESS) {
+    entry->ok = false;
+    const TcEntry* out = entry.get();
+    cache.emplace(key, std::move(entry));
+    return out;
+  }
+
+  cublasLtMatmulPreference_t pref = nullptr;
+  cublasLtMatmulHeuristicResult_t heur{};
+  int returned = 0;
+  if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                           &k_sm70_lt_ws_bytes, sizeof(k_sm70_lt_ws_bytes)) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulAlgoGetHeuristic(lt, entry->op, entry->aw, entry->bx, entry->cd, entry->cd,
+                                     pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
+      returned > 0) {
+    entry->algo = heur.algo;
+    entry->ok = true;
+  }
+  if (pref) cublasLtMatmulPreferenceDestroy(pref);
+  const TcEntry* out = entry.get();
+  cache.emplace(key, std::move(entry));
+  return out;
+}
+
+template <Sm75Int8Mode Mode>
+bool try_sm70_tc_int8_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, cudaStream_t stream) {
+  if (!sm70_int8_tc_enabled() || kernels::device_cc() != 70) return false;
+  const int m = x.rows;
+  const int n_eff = (Mode == Sm75Int8Mode::dual_swiglu) ? (w.rows / 2) : w.rows;
+  const int k = w.cols;
+  if (m <= 0 || n_eff <= 0 || k <= 0) return true;
+  if ((k & 7) != 0 || (n_eff & 7) != 0) return false;
+  if (!kernels::is_aligned16(x.codes) || !kernels::is_aligned16(w.codes)) return false;
+
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const cublasLtHandle_t lt = get_sm70_lt_handle(dev);
+  if (!lt) return false;
+
+  constexpr int k_m_chunk = 4096;
+  constexpr int k_n_chunk = 4096;
+  const int m_cap = std::min(m, k_m_chunk);
+  const int n_cap = std::min(n_eff, k_n_chunk);
+
+  // Pre-verify algorithm exists for the primary chunk size before allocating temp memory.
+  if (!get_sm70_tc_entry(lt, dev, m_cap, n_cap, k)->ok) return false;
+
+  const std::size_t x_bytes = std::size_t(m_cap) * std::size_t(k) * sizeof(__half);
+  const std::size_t w_bytes = std::size_t(n_cap) * std::size_t(k) * sizeof(__half);
+  const std::size_t acc_bytes = std::size_t(m_cap) * std::size_t(n_cap) * sizeof(float);
+
+  __half* x_f16 = nullptr;
+  __half* w_f16 = nullptr;
+  float* acc_g = nullptr;
+  float* acc_u = nullptr;
+  void* lt_ws = nullptr;
+  CUDA_CHECK(cudaMallocAsync(&x_f16, x_bytes, stream));
+  CUDA_CHECK(cudaMallocAsync(&w_f16, w_bytes, stream));
+  CUDA_CHECK(cudaMallocAsync(&acc_g, acc_bytes, stream));
+  if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
+    CUDA_CHECK(cudaMallocAsync(&acc_u, acc_bytes, stream));
+  }
+  CUDA_CHECK(cudaMallocAsync(&lt_ws, k_sm70_lt_ws_bytes, stream));
+
+  const auto* x_i8 = static_cast<const std::int8_t*>(x.codes);
+  const auto* w_i8 = static_cast<const std::int8_t*>(w.codes);
+  const float alpha = 1.f, beta = 0.f;
+
+  auto launch_cast = [&](const std::int8_t* src, __half* dst, std::size_t elems) {
+    const std::size_t n_vec4 = elems >> 2;
+    cast_s8_to_f16_vec4_kernel<<<int((n_vec4 + 255) >> 8), 256, 0, stream>>>(src, dst, n_vec4);
+    CUDA_CHECK(cudaGetLastError());
+  };
+
+  auto run_mm = [&](const TcEntry* e, const __half* w_buf, const __half* x_buf, float* out_buf) {
+    const cublasStatus_t st = cublasLtMatmul(
+        lt, e->op, &alpha, w_buf, e->aw, x_buf, e->bx, &beta, out_buf, e->cd, out_buf, e->cd,
+        &e->algo, lt_ws, k_sm70_lt_ws_bytes, stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error("sm70_tc_int8_gemm: cublasLtMatmul failed with status " + std::to_string(int(st)));
+    }
+  };
+
+  for (int m0 = 0; m0 < m; m0 += k_m_chunk) {
+    const int mc = std::min(k_m_chunk, m - m0);
+    launch_cast(x_i8 + std::size_t(m0) * std::size_t(k), x_f16, std::size_t(mc) * std::size_t(k));
+    for (int n0 = 0; n0 < n_eff; n0 += k_n_chunk) {
+      const int nc = std::min(k_n_chunk, n_eff - n0);
+      const TcEntry* e = get_sm70_tc_entry(lt, dev, mc, nc, k);
+      if (!e->ok) {
+        CUDA_CHECK(cudaFreeAsync(lt_ws, stream));
+        if constexpr (Mode == Sm75Int8Mode::dual_swiglu) CUDA_CHECK(cudaFreeAsync(acc_u, stream));
+        CUDA_CHECK(cudaFreeAsync(acc_g, stream));
+        CUDA_CHECK(cudaFreeAsync(w_f16, stream));
+        CUDA_CHECK(cudaFreeAsync(x_f16, stream));
+        return false;
+      }
+      launch_cast(w_i8 + std::size_t(n0) * std::size_t(k), w_f16, std::size_t(nc) * std::size_t(k));
+      run_mm(e, w_f16, x_f16, acc_g);
+      const std::size_t elems = std::size_t(mc) * std::size_t(nc);
+      const int grid_epi = int((elems + 255) >> 8);
+      if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
+        launch_cast(w_i8 + std::size_t(n_eff + n0) * std::size_t(k), w_f16, std::size_t(nc) * std::size_t(k));
+        run_mm(e, w_f16, x_f16, acc_u);
+        sm70_tc_epilogue_swiglu_kernel<<<grid_epi, 256, 0, stream>>>(
+            acc_g, acc_u, x.scale, w.scale, w.bias, y, m0, n0, mc, nc, n_eff);
+      } else if constexpr (Mode == Sm75Int8Mode::plain) {
+        sm70_tc_epilogue_plain_kernel<<<grid_epi, 256, 0, stream>>>(
+            acc_g, x.scale, w.scale, w.bias, y, m0, n0, mc, nc, n_eff);
+      } else {
+        sm70_tc_epilogue_gate_kernel<<<grid_epi, 256, 0, stream>>>(
+            acc_g, x.scale, w.scale, w.bias, gate, m0, n0, mc, nc, n_eff);
+      }
+      CUDA_CHECK(cudaGetLastError());
+    }
+  }
+
+  CUDA_CHECK(cudaFreeAsync(lt_ws, stream));
+  if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
+    CUDA_CHECK(cudaFreeAsync(acc_u, stream));
+  }
+  CUDA_CHECK(cudaFreeAsync(acc_g, stream));
+  CUDA_CHECK(cudaFreeAsync(w_f16, stream));
+  CUDA_CHECK(cudaFreeAsync(x_f16, stream));
+  return true;
+}
+
 template <Sm75Int8Mode Mode>
 void launch_sm75_int8_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, cudaStream_t stream) {
+  if (try_sm70_tc_int8_gemm<Mode>(x, w, y, gate, stream)) return;
   constexpr int k_bn = (Mode == Sm75Int8Mode::dual_swiglu) ? 64 : 128;
   const int n_eff = (Mode == Sm75Int8Mode::dual_swiglu) ? (w.rows / 2) : w.rows;
   cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4> swizzle;
